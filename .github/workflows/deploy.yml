@@ -7,6 +7,7 @@ on:
       - '**.py'
       - 'requirements.txt'
       - '**.sh'
+      - '.python-version'
       - '.github/workflows/deploy.yml'
 
 jobs:
@@ -22,7 +23,7 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v5.3.0
       with:
-        python-version: '3.12'
+        python-version-file: '.python-version'
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip
@@ -63,10 +64,33 @@ jobs:
           else
             echo 'DISCORD_WEBHOOK_URL="${{ secrets.DISCORD_WEBHOOK_URL }}"' >> .env
           fi
+
+          # システム Python と venv のバージョンがズレていたら自動再構築
+          SYS_PY_VER=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+          if [ ! -d "$HOME/discord_bot/lib/python${SYS_PY_VER}" ]; then
+            echo "Python version mismatch detected. Rebuilding venv for Python ${SYS_PY_VER}..."
+            python3 -m venv "$HOME/discord_bot"
+          fi
+
           source ~/discord_bot/bin/activate
           pip install --upgrade pip
           pip install -r requirements.txt
+
+          sudo supervisorctl reread
+          sudo supervisorctl update
           sudo supervisorctl restart discord-bot
+          sleep 6
+          sudo supervisorctl status discord-bot | grep -q "RUNNING"
+
+          # .python-version と本番 Python の差分通知
+          if [ -f .python-version ]; then
+            REPO_PY_VER=$(tr -d '[:space:]' < .python-version | cut -d. -f1,2)
+            if [ "$SYS_PY_VER" != "$REPO_PY_VER" ] && [ -n "${{ secrets.DISCORD_WEBHOOK_URL }}" ]; then
+              curl -s -H "Content-Type: application/json" -X POST \
+                -d "{\"content\": \"⚠️ **[Python バージョン差異]** 本番 GCE の Python (${SYS_PY_VER}) とリポジトリの \`.python-version\` (${REPO_PY_VER}) が一致していません。CI/Dependabot 環境を合わせるため更新を検討してください。\"}" \
+                "${{ secrets.DISCORD_WEBHOOK_URL }}" || true
+            fi
+          fi
 
     - name: Notify failure to Discord
       if: failure()

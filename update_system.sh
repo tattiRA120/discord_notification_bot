@@ -54,10 +54,52 @@ if command -v needrestart >/dev/null 2>&1; then
   NEEDRESTART_SERVICES=$(sudo needrestart -r l 2>/dev/null | grep -E "Required|Service" || true)
 fi
 
+# 3. Discord Bot 仮想環境の Python バージョン追従 & 稼働チェック
+BOT_DIR="${HOME}/discord_bot"
+BOT_REBUILT=false
+BOT_WARNING=""
+PY_VERSION_WARNING=""
+
+if [ -d "$BOT_DIR" ]; then
+  SYS_PY_VER=$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')
+  if [ ! -d "${BOT_DIR}/lib/python${SYS_PY_VER}" ]; then
+    echo "=== Python version changed (${SYS_PY_VER}): rebuilding discord_bot venv ==="
+    python3 -m venv "$BOT_DIR"
+    "${BOT_DIR}/bin/pip" install --upgrade pip
+    "${BOT_DIR}/bin/pip" install -r "${BOT_DIR}/requirements.txt"
+    sudo supervisorctl restart discord-bot
+    sleep 6
+    BOT_REBUILT=true
+  fi
+
+  if [ -f "${BOT_DIR}/.python-version" ]; then
+    REPO_PY_VER=$(tr -d '[:space:]' < "${BOT_DIR}/.python-version" | cut -d. -f1,2)
+    if [ "$SYS_PY_VER" != "$REPO_PY_VER" ]; then
+      PY_VERSION_WARNING="⚠️ **Python バージョン差異**: 本番 GCE (${SYS_PY_VER}) とリポジトリの \`.python-version\` (${REPO_PY_VER}) が一致していません。CI/Dependabot 環境を合わせるため更新を検討してください。"
+    fi
+  fi
+
+  if ! sudo supervisorctl status discord-bot | grep -q "RUNNING"; then
+    BOT_WARNING="🚨 **discord-bot が RUNNING ではありません！** \`sudo supervisorctl status\` および \`/var/log/discord-bot.err.log\` を確認してください。"
+  fi
+fi
+
 echo "=== System Update Completed ==="
 
 # 通知メッセージの構築
 NOTIFICATION_MSG="✅ [${SERVER_NAME}] サーバーのシステムアップデートが完了しました。\n"
+
+if [ "$BOT_REBUILT" = true ]; then
+  NOTIFICATION_MSG="${NOTIFICATION_MSG}\n🔄 Python のバージョン更新を検知したため、\`discord_bot\` の仮想環境を再構築して再起動しました。"
+fi
+
+if [ -n "$BOT_WARNING" ]; then
+  NOTIFICATION_MSG="${NOTIFICATION_MSG}\n${BOT_WARNING}"
+fi
+
+if [ -n "$PY_VERSION_WARNING" ]; then
+  NOTIFICATION_MSG="${NOTIFICATION_MSG}\n${PY_VERSION_WARNING}"
+fi
 
 if [ "$REBOOT_REQUIRED" = true ]; then
   NOTIFICATION_MSG="${NOTIFICATION_MSG}\n⚠️ **OSの再起動が必要です！**\n以下のコマンドを実行してサーバーを再起動してください。\n\`\`\`bash\nsudo reboot\n\`\`\`"
