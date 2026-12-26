@@ -12,3 +12,5 @@ __pycache__/
 review_results/
 task/
 archive/
+rust/target/
+rust/.env

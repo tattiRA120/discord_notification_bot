@@ -1,0 +1,82 @@
+use crate::commands::BotCommands;
+use crate::constants;
+use crate::db;
+use crate::tasks::BotTasks;
+use crate::voice_events::{SleepCheckManager, VoiceEvents};
+use crate::voice_state_manager::{BotStatusUpdater, CallNotificationManager, StatisticalSessionManager, VoiceStateManager};
+use serenity::prelude::*;
+use tracing::{error, info};
+
+struct BotData;
+
+impl TypeMapKey for BotData {
+    type Value = AppState;
+}
+
+pub struct AppState {
+    pub sleep_check_manager: SleepCheckManager,
+    pub voice_state_manager: VoiceStateManager,
+    pub bot_commands: BotCommands,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    dotenvy::dotenv().ok();
+
+    let token = std::env::var("DISCORD_BOT_TOKEN")
+        .expect("DISCORD_BOT_TOKEN environment variable is not set.");
+
+    if let Err(e) = db::init_db().await {
+        error!("Database initialization failed: {}", e);
+        std::process::exit(1);
+    }
+    info!("Database initialized.");
+
+    crate::config::load_channels_from_file();
+
+    let sleep_check_mgr = SleepCheckManager::new();
+    sleep_check_mgr.load_active_muted_members().await;
+
+    let call_notification_mgr = CallNotificationManager::new();
+    let statistical_session_mgr = StatisticalSessionManager::new();
+    let bot_status_updater = BotStatusUpdater::new();
+    let voice_state_mgr = VoiceStateManager::new(
+        call_notification_mgr,
+        statistical_session_mgr,
+        bot_status_updater,
+    );
+
+    let bot_commands = BotCommands::new(
+        sleep_check_mgr.clone(),
+        voice_state_mgr.clone(),
+    );
+
+    let app_state = AppState {
+        sleep_check_manager: sleep_check_mgr,
+        voice_state_manager: voice_state_mgr,
+        bot_commands,
+    };
+
+    let intents = GatewayIntents::all();
+    let mut builder = Client::builder(&token, intents);
+
+    // イベントハンドラを登録
+    let voice_events = VoiceEvents::new(
+        app_state.sleep_check_manager.clone(),
+        app_state.voice_state_manager.clone(),
+    );
+    builder = builder.event_handler(voice_events);
+
+    let mut client = builder.await.expect("Error creating client");
+
+    {
+        let mut data = client.data.write().await;
+        data.insert::<BotData>(app_state);
+    }
+
+    if let Err(e) = client.start().await {
+        error!("Bot error: {}", e);
+    }
+}
