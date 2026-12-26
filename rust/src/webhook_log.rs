@@ -1,10 +1,12 @@
 use crate::constants;
-use tracing::{debug, error, info, warn};
+use tracing::debug;
 
+#[allow(dead_code)]
 pub struct WebhookLog {
     pub webhook_url: Option<String>,
 }
 
+#[allow(dead_code)]
 impl WebhookLog {
     pub fn new() -> Self {
         let webhook_url = std::env::var("DISCORD_WEBHOOK_URL").ok();
@@ -12,7 +14,7 @@ impl WebhookLog {
     }
 
     pub async fn send_log(&self, _ctx: &serenity::prelude::Context, level: &str, message: &str) {
-        let color = match level {
+        let _color = match level {
             "ERROR" => constants::EMBED_COLOR_ERROR,
             "WARNING" => constants::EMBED_COLOR_WARNING,
             _ => constants::EMBED_COLOR_INFO,

@@ -3,13 +3,15 @@ use crate::db;
 use crate::formatters;
 use chrono::Datelike;
 use serenity::all::{Colour, CreateEmbed};
-use serenity::model::id::{ChannelId, GuildId};
+use serenity::model::id::ChannelId;
 use serenity::builder::CreateMessage;
 use serenity::prelude::*;
-use tracing::{debug, error, info};
+use tracing::{error, info};
 
+#[allow(dead_code)]
 pub struct BotTasks {}
 
+#[allow(dead_code)]
 impl BotTasks {
     pub fn new() -> Self {
         Self {}

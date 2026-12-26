@@ -1,15 +1,13 @@
-use crate::config;
 use crate::constants;
 use crate::db;
 use crate::formatters;
 use crate::voice_state_manager::VoiceStateManager;
 use serenity::all::{Colour, CreateEmbed};
 use serenity::model::prelude::*;
-use serenity::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::{debug, error, info};
+use tracing::error;
 
 pub struct BotCommands {
     pub sleep_check_manager: Arc<RwLock<crate::voice_events::SleepCheckManager>>,

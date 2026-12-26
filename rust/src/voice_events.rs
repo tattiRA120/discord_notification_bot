@@ -1,7 +1,6 @@
 use crate::config;
 use crate::constants;
 use crate::db;
-use crate::formatters;
 use crate::voice_state_manager::VoiceStateManager;
 use serenity::all::{Colour, CreateEmbed};
 use serenity::builder::{CreateMessage, EditMember};
@@ -204,8 +203,8 @@ impl SleepCheckManager {
                         }
                     };
 
-                    let mut edit_builder = EditMember::new().mute(true).deafen(true);
-                    if let Err(e) = self.http.edit_member(GuildId::new(guild_id), UserId::new(member_id), &mut edit_builder, None).await {
+                    let edit_builder = EditMember::new().mute(true).deafen(true);
+                    if let Err(e) = self.http.edit_member(GuildId::new(guild_id), UserId::new(member_id), &edit_builder, None).await {
                         error!("Failed to mute member {}: {}", member_id, e);
                     } else {
                         info!("Muted member {} ({}).", member.user.id, member_id);
@@ -285,7 +284,7 @@ impl EventHandler for VoiceEvents {
     async fn voice_state_update(&self, ctx: Context, before: Option<VoiceState>, after: VoiceState) {
         let guild_id = after.guild_id.or_else(|| before.as_ref().and_then(|v| v.guild_id));
         let Some(guild_id) = guild_id else { return };
-        let Some(member) = ctx.cache.member(guild_id, after.user_id).map(|m| m.clone()) else { return };
+        let Some(member) = ctx.cache.guild(guild_id).and_then(|g| g.members.get(&after.user_id).cloned()) else { return };
 
         let channel_before = before.as_ref().and_then(|v| v.channel_id);
         let channel_after = after.channel_id;
@@ -299,15 +298,15 @@ impl EventHandler for VoiceEvents {
         };
 
         match (channel_before, channel_after) {
-            (None, Some(channel_after)) => {
+            (None, Some(_channel_after)) => {
                 if let Some(ch) = channel_after_obj {
                     let channel_id_u64 = ch.id.get();
                     let member_id_u64 = member.user.id.get();
-                    let mut vsm = self.voice_state_manager.write().await;
-                    let ended = vsm.notify_member_joined(&ctx, guild_id.get(), channel_id_u64, member_id_u64).await;
+                    let vsm = self.voice_state_manager.write().await;
+                    let _ended = vsm.notify_member_joined(&ctx, guild_id.get(), channel_id_u64, member_id_u64).await;
                     drop(vsm);
 
-                    let mut scm = self.sleep_check_manager.write().await;
+                    let scm = self.sleep_check_manager.write().await;
                     let members: Vec<Member> = ctx.cache.guild(guild_id)
                         .map(|g| g.members.values().cloned().collect())
                         .unwrap_or_default();
@@ -323,27 +322,26 @@ impl EventHandler for VoiceEvents {
                             let scm_clone = Arc::new(tokio::sync::Mutex::new(scm_clone_inner));
                             drop(scm);
                             let nc = nc_id;
-                            let http = self.sleep_check_manager.read().await.http.clone();
+                            let _http = self.sleep_check_manager.read().await.http.clone();
                             let guild_id_u64 = guild_id.get();
                             let nc_u64 = nc;
                             tokio::spawn(async move {
                                 scm_clone.lock().await.check_lonely_channel(guild_id_u64, channel_id_u64, member_id_u64, nc_u64).await;
                             });
-                            let mut scm2 = self.sleep_check_manager.write().await;
+                            let scm2 = self.sleep_check_manager.write().await;
                             scm2.add_lonely_channel(guild_id.get(), ch.id.get(), lonely_member.user.id.get()).await;
                         }
                     }
                 }
             }
             (Some(before_channel_id), Some(channel_after)) => {
-                if channel_after != before_channel_id {
-                    if let Some(ch_before) = channel_before_obj {
-                        if let Some(ch_after) = channel_after_obj {
-                            let mut vsm = self.voice_state_manager.write().await;
-                            let (ended_before, _joined) = vsm.notify_member_moved(&ctx, &member, &ch_before, &ch_after).await;
-                            drop(vsm);
-                        }
-                    }
+                if channel_after != before_channel_id
+                    && let Some(ch_before) = channel_before_obj
+                    && let Some(ch_after) = channel_after_obj
+                {
+                    let vsm = self.voice_state_manager.write().await;
+                    let (_ended_before, _joined) = vsm.notify_member_moved(&ctx, &member, &ch_before, &ch_after).await;
+                    drop(vsm);
                 }
             }
             _ => {}

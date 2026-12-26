@@ -3,7 +3,7 @@ use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqlitePool};
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info};
 
 // データベースファイル名
 static DB_POOL: OnceLock<SqlitePool> = OnceLock::new();
@@ -188,6 +188,7 @@ pub async fn init_db() -> Result<(), sqlx::Error> {
 
 /// 指定された月のメンバーの累計通話時間を更新または挿入します。
 /// 更新後の total_duration を返します。
+#[allow(dead_code)]
 pub async fn update_member_monthly_stats(
     month_key: &str,
     member_id: i64,
@@ -335,6 +336,7 @@ pub async fn get_guild_settings(guild_id: u64) -> Result<SqliteRow, sqlx::Error>
 }
 
 /// ギルド設定を更新または挿入する (UPSERT)
+#[allow(dead_code)]
 pub async fn update_guild_settings(
     guild_id: u64,
     lonely_timeout_minutes: Option<i64>,
@@ -379,6 +381,7 @@ pub async fn update_guild_settings(
 }
 
 /// 指定されたメンバーの総通話時間をデータベースから取得します。
+#[allow(dead_code)]
 pub async fn get_total_call_time(member_id: i64) -> Result<i64, sqlx::Error> {
     let pool = get_pool();
     let row: Option<(Option<i64>,)> = sqlx::query_as(&format!(
@@ -405,6 +408,7 @@ pub struct SessionWithParticipants {
     pub id: i64,
     pub start_time: String,
     pub duration: i64,
+    #[allow(dead_code)]
     pub participants: Vec<i64>,
 }
 
@@ -518,6 +522,7 @@ pub async fn get_monthly_member_stats(
 }
 
 /// 指定された年度の全セッションと参加者を取得します。
+#[allow(dead_code)]
 pub async fn get_annual_voice_sessions(
     year: &str,
 ) -> Result<Vec<SessionWithParticipants>, sqlx::Error> {
@@ -562,6 +567,7 @@ pub async fn get_annual_voice_sessions(
 }
 
 /// 指定された年度のメンバー別累計通話時間を取得します。
+#[allow(dead_code)]
 pub async fn get_annual_member_total_stats(
     year: &str,
 ) -> Result<HashMap<i64, i64>, sqlx::Error> {
@@ -591,6 +597,7 @@ pub async fn get_annual_member_total_stats(
 }
 
 /// 指定されたメンバーIDリストに含まれるメンバーの総通話時間を取得します。
+#[allow(dead_code)]
 pub async fn get_total_call_time_for_guild_members(
     member_ids: &[i64],
 ) -> Result<HashMap<i64, i64>, sqlx::Error> {
@@ -669,6 +676,7 @@ pub async fn increment_mute_count(user_id: i64) -> Result<(), sqlx::Error> {
 }
 
 /// 指定されたユーザーのミュート回数を取得します。
+#[allow(dead_code)]
 pub async fn get_mute_count(user_id: i64) -> Result<i64, sqlx::Error> {
     let pool = get_pool();
     let row: Option<(i64,)> = sqlx::query_as(&format!(
@@ -703,6 +711,7 @@ pub async fn get_monthly_mute_counts(month_key: &str) -> Result<Vec<(i64, i64)>,
 }
 
 /// 全メンバーの累計ミュート回数を取得する。
+#[allow(dead_code)]
 pub async fn get_total_mute_counts() -> Result<Vec<(i64, i64)>, sqlx::Error> {
     let pool = get_pool();
     let rows: Vec<(i64, i64)> = sqlx::query_as(&format!(

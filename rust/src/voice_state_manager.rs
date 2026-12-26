@@ -24,6 +24,12 @@ pub struct CallNotificationManager {
     pub call_sessions: Arc<RwLock<HashMap<(u64, u64), CallSessionInfo>>>,
 }
 
+impl Default for CallNotificationManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CallNotificationManager {
     pub fn new() -> Self {
         info!("CallNotificationManager initialized.");
@@ -37,7 +43,7 @@ impl CallNotificationManager {
         guild_id: u64,
         embed: CreateEmbed,
         content: Option<&str>,
-        allowed_mentions: Option<serenity::builder::CreateAllowedMentions>,
+        _allowed_mentions: Option<serenity::builder::CreateAllowedMentions>,
     ) {
         let notification_channel_id = match config::get_notification_channel_id(guild_id) {
             Some(id) => id,
@@ -78,14 +84,13 @@ impl CallNotificationManager {
 
         let mut sessions = call_sessions.write().await;
 
-        if !sessions.contains_key(&(guild_id, channel.id.get())) {
-            sessions.insert(
-                (guild_id, channel.id.get()),
-                CallSessionInfo {
-                    start_time: chrono::Utc::now(),
-                    first_member: member.user.id.get(),
-                },
-            );
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            sessions.entry((guild_id, channel.id.get()))
+        {
+            e.insert(CallSessionInfo {
+                start_time: chrono::Utc::now(),
+                first_member: member.user.id.get(),
+            });
             info!("Starting new call session in channel {} ({}).", channel.id, guild_id);
 
             let jst_time = formatters::convert_utc_to_jst(chrono::Utc::now());
@@ -97,7 +102,7 @@ impl CallNotificationManager {
                 .field(constants::EMBED_FIELD_STARTED_BY, member.display_name(), false)
                 .field(
                     constants::EMBED_FIELD_START_TIME,
-                    &jst_time.format("%Y/%m/%d %H:%M:%S").to_string(),
+                    jst_time.format("%Y/%m/%d %H:%M:%S").to_string(),
                     false,
                 );
 
@@ -164,6 +169,12 @@ pub struct SessionData {
 #[derive(Clone)]
 pub struct StatisticalSessionManager {
     pub active_voice_sessions: Arc<RwLock<HashMap<(u64, u64), SessionData>>>,
+}
+
+impl Default for StatisticalSessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StatisticalSessionManager {
@@ -234,15 +245,15 @@ impl StatisticalSessionManager {
                 session_data.current_members.keys().copied().collect();
 
             for member_id in &current_member_ids - &previous_member_ids {
-                session_data.current_members.insert(member_id.clone(), now);
-                session_data.all_participants.insert(member_id.clone(), ());
+                session_data.current_members.insert(member_id, now);
+                session_data.all_participants.insert(member_id, ());
                 debug!("Added member {} to active_voice_sessions[{:?}].", member_id, key);
             }
 
             for member_id in &previous_member_ids - &current_member_ids {
                 if let Some(join_time) = session_data.current_members.remove(&member_id) {
                     let duration = (now - join_time).num_seconds();
-                    ended_sessions_data.push((member_id.clone(), duration, join_time));
+                    ended_sessions_data.push((member_id, duration, join_time));
                     debug!(
                         "Individual session end data for member {}: Duration {}, Join time {}",
                         member_id, duration, join_time
@@ -307,7 +318,7 @@ impl StatisticalSessionManager {
             if let Err(e) = db::record_voice_session_to_db(
                 &session_data.session_start.to_rfc3339(),
                 overall_duration,
-                &session_data.all_participants.keys().map(|&k| k as i64).collect::<Vec<i64>>().as_slice(),
+                &session_data.all_participants.keys().map(|&k| k as i64).collect::<Vec<i64>>(),
             )
             .await
             {
@@ -406,6 +417,12 @@ pub struct BotStatusUpdater {
     pub active_status_channels: Arc<RwLock<HashSet<(u64, u64)>>>,
 }
 
+impl Default for BotStatusUpdater {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BotStatusUpdater {
     pub fn new() -> Self {
         Self {
@@ -470,7 +487,7 @@ impl VoiceStateManager {
 
         if member_count == 1 {
             let guild_id_obj = GuildId::new(guild_id);
-            let member = ctx.cache.member(guild_id_obj, UserId::new(member_id)).map(|m| (*m).clone());
+            let member = ctx.cache.guild(guild_id_obj).and_then(|g| g.members.get(&UserId::new(member_id)).cloned());
             let channel = ctx.cache.guild(guild_id_obj)
                 .and_then(|g| g.channels.get(&ChannelId::new(channel_id)).cloned());
             if let (Some(member), Some(channel)) = (member, channel) {
@@ -491,11 +508,10 @@ impl VoiceStateManager {
             self.bot_status_updater.add_active_channel(guild_id, channel_id).await;
         }
 
-        let ended_sessions_data = self
+        self
             .statistical_session_manager
-            .update_session_members(ctx, guild_id, channel_id).await;
-
-        ended_sessions_data
+            .update_session_members(ctx, guild_id, channel_id)
+            .await
     }
 
     pub async fn notify_member_left(
@@ -619,20 +635,20 @@ impl VoiceStateManager {
             let now = chrono::Utc::now();
             let key = (guild_id, channel_after.id.get());
             let sessions = self.statistical_session_manager.active_voice_sessions.read().await;
-            if let Some(session) = sessions.get(&key) {
-                if !session.current_members.contains_key(&member.user.id.get()) {
-                    joined_session_data = Some((member.user.id.get(), 0, now));
-                }
+            if let Some(session) = sessions.get(&key)
+                && !session.current_members.contains_key(&member.user.id.get())
+            {
+                joined_session_data = Some((member.user.id.get(), 0, now));
             }
             drop(sessions);
         } else if self.statistical_session_manager.is_session_active(guild_id, channel_after.id.get()).await {
             let now = chrono::Utc::now();
             let key = (guild_id, channel_after.id.get());
             let sessions = self.statistical_session_manager.active_voice_sessions.read().await;
-            if let Some(session) = sessions.get(&key) {
-                if !session.current_members.contains_key(&member.user.id.get()) {
-                    joined_session_data = Some((member.user.id.get(), 0, now));
-                }
+            if let Some(session) = sessions.get(&key)
+                && !session.current_members.contains_key(&member.user.id.get())
+            {
+                joined_session_data = Some((member.user.id.get(), 0, now));
             }
             drop(sessions);
         }

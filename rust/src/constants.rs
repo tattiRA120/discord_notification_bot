@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 // マジックナンバーを定義するファイル
 
 use serenity::builder::CreateAllowedMentions;

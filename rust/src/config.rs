@@ -1,8 +1,7 @@
 use crate::constants;
-use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 // サーバーごとの通知先チャンネルIDを保存する構造体
 // キー: guild_id (String), 値: channel_id (u64)
@@ -15,10 +14,8 @@ fn channels_lock() -> &'static RwLock<HashMap<String, u64>> {
 // 通知チャンネル設定を保存するファイルのパス
 const CHANNELS_FILE: &str = constants::CHANNELS_FILE_NAME;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ChannelSettings(HashMap<String, u64>);
-
 /// 通知チャンネル設定をファイルに保存する
+#[allow(dead_code)]
 pub fn save_channels_to_file() {
     info!("Saving notification channel settings to file '{}'.", CHANNELS_FILE);
     let channels = channels_lock()
@@ -65,7 +62,7 @@ pub fn load_channels_from_file() {
                                 CHANNELS_FILE
                             );
                         }
-                        Err(e) => {
+                        Err(_) => {
                             error!("Error: Failed to load {}. Invalid JSON format.", CHANNELS_FILE);
                             *channels_lock()
                                 .write()
@@ -125,6 +122,7 @@ pub fn get_notification_channel_id(guild_id: u64) -> Option<u64> {
 }
 
 /// 指定されたギルドの通知チャンネルIDを設定する
+#[allow(dead_code)]
 pub fn set_notification_channel_id(guild_id: u64, channel_id: u64) {
     let guild_id_str = guild_id.to_string();
     {
