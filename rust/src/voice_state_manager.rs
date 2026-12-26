@@ -340,12 +340,7 @@ impl StatisticalSessionManager {
     }
 
     pub async fn get_active_session_keys(&self) -> Vec<(u64, u64)> {
-        self.active_voice_sessions
-            .read()
-            .await
-            .keys()
-            .copied()
-            .collect()
+        self.active_voice_sessions.read().await.keys().copied().collect()
     }
 
     pub async fn get_session_start_time(
@@ -461,39 +456,44 @@ impl VoiceStateManager {
     pub async fn notify_member_joined(
         &self,
         ctx: &Context,
-        member: &Member,
-        channel_after: &GuildChannel,
+        guild_id: u64,
+        channel_id: u64,
+        member_id: u64,
     ) -> Vec<(u64, i64, chrono::DateTime<chrono::Utc>)> {
         info!(
             "notify_member_joined: Member {} joined channel {} ({}).",
-            member.user.id, channel_after.id, channel_after.name
+            member_id, channel_id, channel_id
         );
-        let guild_id = member.guild_id.get();
-
         let member_count = ctx.cache.guild(GuildId::new(guild_id))
             .map(|g| g.members.len())
             .unwrap_or(0);
 
         if member_count == 1 {
-            CallNotificationManager::notify_call_start(
-                ctx,
-                member,
-                channel_after,
-                &self.call_notification_manager.call_sessions,
-            )
-            .await;
+            let guild_id_obj = GuildId::new(guild_id);
+            let member = ctx.cache.member(guild_id_obj, UserId::new(member_id)).map(|m| (*m).clone());
+            let channel = ctx.cache.guild(guild_id_obj)
+                .and_then(|g| g.channels.get(&ChannelId::new(channel_id)).cloned());
+            if let (Some(member), Some(channel)) = (member, channel) {
+                CallNotificationManager::notify_call_start(
+                    ctx,
+                    &member,
+                    &channel,
+                    &self.call_notification_manager.call_sessions,
+                )
+                .await;
+            }
         }
 
         if member_count >= constants::MIN_MEMBERS_FOR_SESSION {
-            if !self.statistical_session_manager.is_session_active(guild_id, channel_after.id.get()).await {
-                self.statistical_session_manager.start_session(ctx, guild_id, channel_after.id.get()).await;
+            if !self.statistical_session_manager.is_session_active(guild_id, channel_id).await {
+                self.statistical_session_manager.start_session(ctx, guild_id, channel_id).await;
             }
-            self.bot_status_updater.add_active_channel(guild_id, channel_after.id.get()).await;
+            self.bot_status_updater.add_active_channel(guild_id, channel_id).await;
         }
 
         let ended_sessions_data = self
             .statistical_session_manager
-            .update_session_members(ctx, guild_id, channel_after.id.get()).await;
+            .update_session_members(ctx, guild_id, channel_id).await;
 
         ended_sessions_data
     }

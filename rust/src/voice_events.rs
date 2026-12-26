@@ -256,7 +256,7 @@ impl SleepCheckManager {
                 error!("Failed to get lonely timeout: {}", e);
                 constants::DEFAULT_LONELY_TIMEOUT_MINUTES * constants::SECONDS_PER_MINUTE
             }
-        }
+    }
     }
 }
 
@@ -279,6 +279,7 @@ impl VoiceEvents {
     }
 }
 
+
 #[serenity::async_trait]
 impl EventHandler for VoiceEvents {
     async fn voice_state_update(&self, ctx: Context, before: Option<VoiceState>, after: VoiceState) {
@@ -286,17 +287,24 @@ impl EventHandler for VoiceEvents {
         let Some(guild_id) = guild_id else { return };
         let Some(member) = ctx.cache.member(guild_id, after.user_id).map(|m| m.clone()) else { return };
 
-        let channel_before = before.as_ref().map(|v| v.channel_id);
-        let channel_after = Some(after.channel_id);
+        let channel_before = before.as_ref().and_then(|v| v.channel_id);
+        let channel_after = after.channel_id;
 
-        let channel_after_obj = channel_after.and_then(|c| None);
-        let channel_before_obj = channel_before.and_then(|c| None);
+        let (channel_after_obj, channel_before_obj) = {
+            let guild_arc = ctx.cache.guild(guild_id);
+            (
+                channel_after.and_then(|c| guild_arc.as_ref().and_then(|g| g.channels.get(&c).cloned())),
+                channel_before.and_then(|c| guild_arc.as_ref().and_then(|g| g.channels.get(&c).cloned())),
+            )
+        };
 
         match (channel_before, channel_after) {
-            (None, Some(_)) => {
+            (None, Some(channel_after)) => {
                 if let Some(ch) = channel_after_obj {
+                    let channel_id_u64 = ch.id.get();
+                    let member_id_u64 = member.user.id.get();
                     let mut vsm = self.voice_state_manager.write().await;
-                    let ended = vsm.notify_member_joined(&ctx, &member, &ch).await;
+                    let ended = vsm.notify_member_joined(&ctx, guild_id.get(), channel_id_u64, member_id_u64).await;
                     drop(vsm);
 
                     let mut scm = self.sleep_check_manager.write().await;
@@ -317,8 +325,6 @@ impl EventHandler for VoiceEvents {
                             let nc = nc_id;
                             let http = self.sleep_check_manager.read().await.http.clone();
                             let guild_id_u64 = guild_id.get();
-                            let channel_id_u64 = ch.id.get();
-                            let member_id_u64 = lonely_member.user.id.get();
                             let nc_u64 = nc;
                             tokio::spawn(async move {
                                 scm_clone.lock().await.check_lonely_channel(guild_id_u64, channel_id_u64, member_id_u64, nc_u64).await;
@@ -329,23 +335,18 @@ impl EventHandler for VoiceEvents {
                     }
                 }
             }
-            (Some(_), None) => {
-                if let Some(ch) = channel_before_obj {
-                    let mut vsm = self.voice_state_manager.write().await;
-                    let ended = vsm.notify_member_left(&ctx, &member, &ch).await;
-                    drop(vsm);
-                }
-            }
-            (Some(b), Some(a)) if b != a => {
-                if let Some(ch_before) = channel_before_obj {
-                    if let Some(ch_after) = channel_after_obj {
-                        let mut vsm = self.voice_state_manager.write().await;
-                        let (ended_before, _joined) = vsm.notify_member_moved(&ctx, &member, &ch_before, &ch_after).await;
-                        drop(vsm);
+            (Some(before_channel_id), Some(channel_after)) => {
+                if channel_after != before_channel_id {
+                    if let Some(ch_before) = channel_before_obj {
+                        if let Some(ch_after) = channel_after_obj {
+                            let mut vsm = self.voice_state_manager.write().await;
+                            let (ended_before, _joined) = vsm.notify_member_moved(&ctx, &member, &ch_before, &ch_after).await;
+                            drop(vsm);
+                        }
                     }
                 }
             }
             _ => {}
         }
+        }
     }
-}
