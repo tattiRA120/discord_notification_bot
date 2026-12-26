@@ -3,6 +3,7 @@ use crate::constants;
 use crate::db;
 use crate::formatters;
 use crate::voice_state_manager::VoiceStateManager;
+use serenity::all::{Colour, CreateEmbed};
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 use std::collections::HashMap;
@@ -27,14 +28,13 @@ impl BotCommands {
     }
 
     fn _get_member_display_names(&self, guild: &Guild, member_ids: &[u64]) -> Vec<String> {
-        let member_lookup: HashMap<u64, &Member> = guild.members.iter().map(|m| (m.user.id.0, m)).collect();
+        let member_lookup: HashMap<u64, &Member> = guild.members.iter().map(|(uid, m)| (uid.get(), m)).collect();
         member_ids.iter().map(|&mid| {
             member_lookup.get(&mid).map(|m| m.display_name().to_string()).unwrap_or_else(|| mid.to_string())
         }).collect()
     }
-}
 
-    pub async fn create_monthly_stats_embed(&self, guild: &Guild, month: &str) -> Option<(serenity::builder::CreateEmbed, String)> {
+    pub async fn create_monthly_stats_embed(&self, guild: &Guild, month: &str) -> Option<(CreateEmbed, String)> {
         let sessions_data = match db::get_monthly_voice_sessions(month).await {
             Ok(s) => s,
             Err(e) => {
@@ -67,19 +67,19 @@ impl BotCommands {
 
         let participants_map = db::get_participants_by_session_ids_inner(&[longest_session.id]).await;
         let longest_participants = participants_map.get(&longest_session.id).cloned().unwrap_or_default();
-        let longest_names = self._get_member_display_names(guild, &longest_participants);
+        let longest_names = self._get_member_display_names(guild, &longest_participants.iter().map(|&x| x as u64).collect::<Vec<u64>>());
         let longest_info = format!("{}（{})
 参加: {}", formatters::format_duration(longest_duration), longest_date, longest_names.join(", "));
 
-        let mut sorted_members: Vec<(&u64, &i64)> = member_stats.iter().collect();
+        let mut sorted_members: Vec<(u64, &i64)> = member_stats.iter().map(|(k, v)| (*k as u64, v)).collect();
         sorted_members.sort_by(|a, b| b.1.cmp(a.1));
-        let member_ids_in_ranking: Vec<u64> = sorted_members.iter().map(|(id, _)| **id).collect();
+        let member_ids_in_ranking: Vec<u64> = sorted_members.iter().map(|(id, _)| *id).collect();
         let ranking_display_names = self._get_member_display_names(guild, &member_ids_in_ranking);
 
         let mut ranking_lines = Vec::new();
         for (i, (member_id, duration)) in sorted_members.iter().enumerate() {
             let name = ranking_display_names.get(i).cloned().unwrap_or_else(|| member_id.to_string());
-            ranking_lines.push(format!("{}.  {}  {}", i + 1, formatters::format_duration(*duration), name));
+            ranking_lines.push(format!("{}.  {}  {}", i + 1, formatters::format_duration(**duration), name));
         }
         let ranking_text = if ranking_lines.is_empty() { "なし".to_string() } else { ranking_lines.join("\n") };
 
@@ -96,13 +96,13 @@ impl BotCommands {
             return None;
         }
 
-        let mut embed = serenity::builder::CreateEmbed::new();
-        embed.title(format!("【{}】通話統計情報", month_display));
-        embed.colour(serenity::Colour::from(constants::EMBED_COLOR_SUCCESS));
-        embed.field(constants::EMBED_FIELD_AVERAGE_CALL_TIME, formatters::format_duration(monthly_avg), false);
-        embed.field(constants::EMBED_FIELD_LONGEST_CALL, longest_info, false);
-        embed.field(constants::EMBED_FIELD_CALL_RANKING, ranking_text, false);
-        embed.field(constants::EMBED_FIELD_MUTE_RANKING, mute_ranking_text, false);
+        let embed = CreateEmbed::new()
+            .title(format!("【{}】通話統計情報", month_display))
+            .colour(Colour::from(constants::EMBED_COLOR_SUCCESS))
+            .field(constants::EMBED_FIELD_AVERAGE_CALL_TIME, formatters::format_duration(monthly_avg), false)
+            .field(constants::EMBED_FIELD_LONGEST_CALL, longest_info, false)
+            .field(constants::EMBED_FIELD_CALL_RANKING, ranking_text, false)
+            .field(constants::EMBED_FIELD_MUTE_RANKING, mute_ranking_text, false);
 
         Some((embed, month_display))
     }

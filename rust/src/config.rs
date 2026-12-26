@@ -1,12 +1,16 @@
 use crate::constants;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{OnceLock, RwLock};
 use tracing::{debug, error, info, warn};
 
 // サーバーごとの通知先チャンネルIDを保存する構造体
 // キー: guild_id (String), 値: channel_id (u64)
-static SERVER_NOTIFICATION_CHANNELS: RwLock<HashMap<String, u64>> = RwLock::new(HashMap::new());
+static SERVER_NOTIFICATION_CHANNELS: OnceLock<RwLock<HashMap<String, u64>>> = OnceLock::new();
+
+fn channels_lock() -> &'static RwLock<HashMap<String, u64>> {
+    SERVER_NOTIFICATION_CHANNELS.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 // 通知チャンネル設定を保存するファイルのパス
 const CHANNELS_FILE: &str = constants::CHANNELS_FILE_NAME;
@@ -17,7 +21,7 @@ struct ChannelSettings(HashMap<String, u64>);
 /// 通知チャンネル設定をファイルに保存する
 pub fn save_channels_to_file() {
     info!("Saving notification channel settings to file '{}'.", CHANNELS_FILE);
-    let channels = SERVER_NOTIFICATION_CHANNELS
+    let channels = channels_lock()
         .read()
         .expect("Failed to read notification channels lock");
     match serde_json::to_string_pretty(&*channels) {
@@ -53,7 +57,7 @@ pub fn load_channels_from_file() {
                 if !trimmed.is_empty() {
                     match serde_json::from_str::<HashMap<String, u64>>(trimmed) {
                         Ok(channels) => {
-                            *SERVER_NOTIFICATION_CHANNELS
+                            *channels_lock()
                                 .write()
                                 .expect("Failed to write notification channels lock") = channels;
                             debug!(
@@ -63,14 +67,14 @@ pub fn load_channels_from_file() {
                         }
                         Err(e) => {
                             error!("Error: Failed to load {}. Invalid JSON format.", CHANNELS_FILE);
-                            *SERVER_NOTIFICATION_CHANNELS
+                            *channels_lock()
                                 .write()
                                 .expect("Failed to write notification channels lock") =
                                 HashMap::new();
                         }
                     }
                 } else {
-                    *SERVER_NOTIFICATION_CHANNELS
+                    *channels_lock()
                         .write()
                         .expect("Failed to write notification channels lock") = HashMap::new();
                     debug!(
@@ -84,13 +88,13 @@ pub fn load_channels_from_file() {
                     "An error occurred while loading notification channel settings from file '{}': {}",
                     CHANNELS_FILE, e
                 );
-                *SERVER_NOTIFICATION_CHANNELS
+                *channels_lock()
                     .write()
                     .expect("Failed to write notification channels lock") = HashMap::new();
             }
         }
     } else {
-        *SERVER_NOTIFICATION_CHANNELS
+        *channels_lock()
             .write()
             .expect("Failed to write notification channels lock") = HashMap::new();
         info!(
@@ -100,7 +104,7 @@ pub fn load_channels_from_file() {
     }
 
     // JSONに保存されるキーは文字列になるため、読み込み後も辞書のキーを文字列に統一する
-    let channels = SERVER_NOTIFICATION_CHANNELS
+    let channels = channels_lock()
         .read()
         .expect("Failed to read notification channels lock");
     debug!("Loaded notification channel settings: {:?}", *channels);
@@ -109,7 +113,7 @@ pub fn load_channels_from_file() {
 /// 指定されたギルドの通知チャンネルIDを取得する
 pub fn get_notification_channel_id(guild_id: u64) -> Option<u64> {
     let guild_id_str = guild_id.to_string();
-    let channels = SERVER_NOTIFICATION_CHANNELS
+    let channels = channels_lock()
         .read()
         .expect("Failed to read notification channels lock");
     let channel_id = channels.get(&guild_id_str).copied();
@@ -124,7 +128,7 @@ pub fn get_notification_channel_id(guild_id: u64) -> Option<u64> {
 pub fn set_notification_channel_id(guild_id: u64, channel_id: u64) {
     let guild_id_str = guild_id.to_string();
     {
-        let mut channels = SERVER_NOTIFICATION_CHANNELS
+        let mut channels = channels_lock()
             .write()
             .expect("Failed to write notification channels lock");
         channels.insert(guild_id_str, channel_id);

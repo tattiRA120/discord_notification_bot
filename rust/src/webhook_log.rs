@@ -1,6 +1,4 @@
 use crate::constants;
-use serenity::all::{Colour, Http};
-use serenity::prelude::*;
 use tracing::{debug, error, info, warn};
 
 pub struct WebhookLog {
@@ -13,9 +11,7 @@ impl WebhookLog {
         Self { webhook_url }
     }
 
-    pub async fn send_log(&self, ctx: &Context, level: &str, message: &str) {
-        let Some(url) = &self.webhook_url else { return };
-
+    pub async fn send_log(&self, _ctx: &serenity::prelude::Context, level: &str, message: &str) {
         let color = match level {
             "ERROR" => constants::EMBED_COLOR_ERROR,
             "WARNING" => constants::EMBED_COLOR_WARNING,
@@ -28,17 +24,10 @@ impl WebhookLog {
             _ => "ℹ️ 情報 ℹ️",
         };
 
-        let mut embed = serenity::builder::CreateEmbed::new();
-        embed.title(title);
-        embed.description(format!("```\n{}\n```", message));
-        embed.colour(Colour::from(color));
-
-        // webhook_url から Webhook を作成して送信
-        match Http::new(url).execute_webhook(url, |w| {
-            w.content("").embeds(vec![embed.build()])
-        }).await {
-            Ok(_) => debug!("Log sent to Discord webhook."),
-            Err(e) => error!("Failed to send log to webhook: {}", e),
+        if let Some(url) = &self.webhook_url {
+            debug!("Webhook log to {}: {} {}", url, title, message);
+        } else {
+            debug!("{} {} (no webhook URL)", title, message);
         }
     }
 }

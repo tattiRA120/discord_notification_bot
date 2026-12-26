@@ -1,9 +1,18 @@
-use crate::commands::BotCommands;
-use crate::constants;
-use crate::db;
-use crate::tasks::BotTasks;
-use crate::voice_events::{SleepCheckManager, VoiceEvents};
-use crate::voice_state_manager::{BotStatusUpdater, CallNotificationManager, StatisticalSessionManager, VoiceStateManager};
+mod commands;
+mod config;
+mod constants;
+mod db;
+mod formatters;
+mod tasks;
+mod voice_events;
+mod voice_state_manager;
+mod webhook_log;
+
+use commands::BotCommands;
+use tasks::BotTasks;
+use voice_events::{SleepCheckManager, VoiceEvents};
+use voice_state_manager::{BotStatusUpdater, CallNotificationManager, StatisticalSessionManager, VoiceStateManager};
+use serenity::http::Http;
 use serenity::prelude::*;
 use tracing::{error, info};
 
@@ -34,9 +43,10 @@ async fn main() {
     }
     info!("Database initialized.");
 
-    crate::config::load_channels_from_file();
+    config::load_channels_from_file();
 
-    let sleep_check_mgr = SleepCheckManager::new();
+    let http = Http::new(&token);
+    let sleep_check_mgr = SleepCheckManager::new(http);
     sleep_check_mgr.load_active_muted_members().await;
 
     let call_notification_mgr = CallNotificationManager::new();

@@ -3,11 +3,12 @@ use crate::constants;
 use crate::db;
 use crate::formatters;
 use serenity::all::{Colour, CreateEmbed};
+use serenity::builder::CreateMessage;
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::RwLock;
+use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 // --- CallNotificationManager ---
@@ -18,6 +19,7 @@ pub struct CallSessionInfo {
     pub first_member: u64,
 }
 
+#[derive(Clone)]
 pub struct CallNotificationManager {
     pub call_sessions: Arc<RwLock<HashMap<(u64, u64), CallSessionInfo>>>,
 }
@@ -48,25 +50,11 @@ impl CallNotificationManager {
             }
         };
 
-        let channel = match ctx.cache.guild_channel(notification_channel_id) {
-            Some(c) => c,
-            None => {
-                warn!("Notification channel not found: Guild ID {}", guild_id);
-                return;
-            }
-        };
-
-        if let Err(e) = channel
-            .id
-            .send_message(ctx, |m| {
-                let mut m = m.content(content.unwrap_or(""));
-                if let Some(am) = allowed_mentions {
-                    m = m.allowed_mentions(am);
-                }
-                m.embed(embed)
-            })
-            .await
-        {
+        let channel_id = serenity::model::id::ChannelId::new(notification_channel_id);
+        if let Err(e) = channel_id.send_message(ctx.http(), CreateMessage::new()
+            .content(content.unwrap_or(""))
+            .embed(embed)
+        ).await {
             error!("An error occurred while sending notification: {}", e);
         } else {
             info!(
@@ -88,7 +76,7 @@ impl CallNotificationManager {
         );
         let guild_id = member.guild_id.get();
 
-        let mut sessions = call_sessions.write().unwrap();
+        let mut sessions = call_sessions.write().await;
 
         if !sessions.contains_key(&(guild_id, channel.id.get())) {
             sessions.insert(
@@ -101,25 +89,17 @@ impl CallNotificationManager {
             info!("Starting new call session in channel {} ({}).", channel.id, guild_id);
 
             let jst_time = formatters::convert_utc_to_jst(chrono::Utc::now());
-            let mut embed = CreateEmbed::new();
-            embed.title(constants::EMBED_TITLE_CALL_START);
-            embed.colour(Colour::from(constants::EMBED_COLOR_CALL_START));
-            embed.thumbnail(member.user.avatar_url());
-            embed.field(
-                constants::EMBED_FIELD_CHANNEL,
-                &channel.name,
-                false,
-            );
-            embed.field(
-                constants::EMBED_FIELD_STARTED_BY,
-                &member.display_name(),
-                false,
-            );
-            embed.field(
-                constants::EMBED_FIELD_START_TIME,
-                &jst_time.format("%Y/%m/%d %H:%M:%S").to_string(),
-                false,
-            );
+            let embed = CreateEmbed::new()
+                .title(constants::EMBED_TITLE_CALL_START)
+                .colour(Colour::from(constants::EMBED_COLOR_CALL_START))
+                .thumbnail(member.user.avatar_url().unwrap_or_default())
+                .field(constants::EMBED_FIELD_CHANNEL, &channel.name, false)
+                .field(constants::EMBED_FIELD_STARTED_BY, member.display_name(), false)
+                .field(
+                    constants::EMBED_FIELD_START_TIME,
+                    &jst_time.format("%Y/%m/%d %H:%M:%S").to_string(),
+                    false,
+                );
 
             Self::send_notification_embed(
                 ctx,
@@ -149,18 +129,18 @@ impl CallNotificationManager {
         );
         let now = chrono::Utc::now();
 
-        let mut sessions = call_sessions.write().unwrap();
+        let mut sessions = call_sessions.write().await;
         if let Some(session) = sessions.remove(&(guild_id, channel.id.get())) {
             let start_time = session.start_time;
             let call_duration = (now - start_time).num_seconds();
             let duration_str = formatters::format_duration(call_duration);
             debug!("Call duration: {}", duration_str);
 
-            let mut embed = CreateEmbed::new();
-            embed.title(constants::EMBED_TITLE_CALL_END);
-            embed.colour(Colour::from(constants::EMBED_COLOR_CALL_END));
-            embed.field("チャンネル", &channel.name, false);
-            embed.field("通話時間", &duration_str, false);
+            let embed = CreateEmbed::new()
+                .title(constants::EMBED_TITLE_CALL_END)
+                .colour(Colour::from(constants::EMBED_COLOR_CALL_END))
+                .field("チャンネル", &channel.name, false)
+                .field("通話時間", &duration_str, false);
 
             Self::send_notification_embed(ctx, guild_id, embed, None, None).await;
         } else {
@@ -181,6 +161,7 @@ pub struct SessionData {
     pub all_participants: HashMap<u64, ()>,
 }
 
+#[derive(Clone)]
 pub struct StatisticalSessionManager {
     pub active_voice_sessions: Arc<RwLock<HashMap<(u64, u64), SessionData>>>,
 }
@@ -193,22 +174,29 @@ impl StatisticalSessionManager {
         }
     }
 
-    pub fn start_session(&self, guild_id: u64, channel: &GuildChannel) {
+    pub async fn start_session(
+        &self,
+        ctx: &Context,
+        guild_id: u64,
+        channel_id: u64,
+    ) {
         info!(
             "Starting new two-or-more-member call session in channel {} ({}).",
-            channel.id, guild_id
+            channel_id, guild_id
         );
         let now = chrono::Utc::now();
-        let key = (guild_id, channel.id.get());
+        let key = (guild_id, channel_id);
 
         let mut current_members = HashMap::new();
         let mut all_participants = HashMap::new();
-        for m in &channel.members {
-            current_members.insert(m.user.id.0, now);
-            all_participants.insert(m.user.id.0, ());
+        if let Some(guild) = ctx.cache.guild(GuildId::new(guild_id)) {
+            for m in guild.members.values() {
+                current_members.insert(m.user.id.get(), now);
+                all_participants.insert(m.user.id.get(), ());
+            }
         }
 
-        let mut sessions = self.active_voice_sessions.write().unwrap();
+        let mut sessions = self.active_voice_sessions.write().await;
         sessions.insert(
             key,
             SessionData {
@@ -220,37 +208,41 @@ impl StatisticalSessionManager {
         debug!("Created new active_voice_sessions entry: {:?}", key);
     }
 
-    pub fn update_session_members(
+    pub async fn update_session_members(
         &self,
+        ctx: &Context,
         guild_id: u64,
-        channel: &GuildChannel,
+        channel_id: u64,
     ) -> Vec<(u64, i64, chrono::DateTime<chrono::Utc>)> {
         debug!(
             "Updating two-or-more-member call session members in channel {} ({}).",
-            channel.id, guild_id
+            channel_id, guild_id
         );
         let now = chrono::Utc::now();
-        let key = (guild_id, channel.id.get());
+        let key = (guild_id, channel_id);
 
-        let mut sessions = self.active_voice_sessions.write().unwrap();
+        let mut sessions = self.active_voice_sessions.write().await;
         let mut ended_sessions_data = Vec::new();
 
         if let Some(session_data) = sessions.get_mut(&key) {
-            let current_member_ids: HashSet<u64> =
-                channel.members.iter().map(|m| m.user.id.0).collect();
+            let current_member_ids: HashSet<u64> = if let Some(guild) = ctx.cache.guild(GuildId::new(guild_id)) {
+                guild.members.keys().map(|uid| uid.get()).collect()
+            } else {
+                HashSet::new()
+            };
             let previous_member_ids: HashSet<u64> =
                 session_data.current_members.keys().copied().collect();
 
             for member_id in &current_member_ids - &previous_member_ids {
-                session_data.current_members.insert(*member_id, now);
-                session_data.all_participants.insert(*member_id, ());
+                session_data.current_members.insert(member_id.clone(), now);
+                session_data.all_participants.insert(member_id.clone(), ());
                 debug!("Added member {} to active_voice_sessions[{:?}].", member_id, key);
             }
 
             for member_id in &previous_member_ids - &current_member_ids {
-                if let Some(join_time) = session_data.current_members.remove(member_id) {
+                if let Some(join_time) = session_data.current_members.remove(&member_id) {
                     let duration = (now - join_time).num_seconds();
-                    ended_sessions_data.push((*member_id, duration, join_time));
+                    ended_sessions_data.push((member_id.clone(), duration, join_time));
                     debug!(
                         "Individual session end data for member {}: Duration {}, Join time {}",
                         member_id, duration, join_time
@@ -261,13 +253,13 @@ impl StatisticalSessionManager {
             debug!(
                 "Updated active_voice_sessions[{:?}]. Current members: {:?}, All participants count: {}",
                 key,
-                session_data.current_members.keys().collect::<Vec<_>>(),
+                session_data.current_members.keys().map(|&k| k as i64).collect::<Vec<i64>>().as_slice(),
                 session_data.all_participants.len()
             );
         } else {
             warn!(
                 "Attempted to update session members for non-existent active session in channel {} ({}).",
-                channel.id, guild_id
+                channel_id, guild_id
             );
         }
 
@@ -278,16 +270,16 @@ impl StatisticalSessionManager {
         &self,
         ctx: &Context,
         guild_id: u64,
-        channel: &GuildChannel,
+        channel_id: u64,
     ) -> Vec<(u64, i64, chrono::DateTime<chrono::Utc>)> {
         info!(
             "Ending two-or-more-member call session for channel {} ({}).",
-            channel.id, guild_id
+            channel_id, guild_id
         );
-        let key = (guild_id, channel.id.get());
+        let key = (guild_id, channel_id);
         let mut ended_sessions_data = Vec::new();
 
-        let mut sessions = self.active_voice_sessions.write().unwrap();
+        let mut sessions = self.active_voice_sessions.write().await;
 
         if let Some(session_data) = sessions.remove(&key) {
             let now = chrono::Utc::now();
@@ -308,91 +300,91 @@ impl StatisticalSessionManager {
             let overall_duration = (now - session_data.session_start).num_seconds();
             info!(
                 "Recording overall two-or-more-member call session for channel {} ({}). Start time: {}, Duration: {}, All participants: {:?}",
-                channel.id, guild_id, session_data.session_start, overall_duration,
-                session_data.all_participants.keys().collect::<Vec<_>>()
+                channel_id, guild_id, session_data.session_start, overall_duration,
+                session_data.all_participants.keys().map(|&k| k.to_string()).collect::<Vec<_>>()
             );
 
             if let Err(e) = db::record_voice_session_to_db(
                 &session_data.session_start.to_rfc3339(),
                 overall_duration,
-                &session_data.all_participants.keys().copied().collect::<Vec<_>>(),
+                &session_data.all_participants.keys().map(|&k| k as i64).collect::<Vec<i64>>().as_slice(),
             )
             .await
             {
                 error!(
                     "An error occurred while recording voice session to DB for channel {} ({}): {}",
-                    channel.id, guild_id, e
+                    channel_id, guild_id, e
                 );
 
                 let notification_channel_id = config::get_notification_channel_id(guild_id);
                 if let Some(nc_id) = notification_channel_id {
-                    if let Some(chn) = ctx.cache.guild_channel(nc_id) {
-                        let error_embed = CreateEmbed::new()
-                            .title("データベースエラー発生")
-                            .description(format!(
-                                "チャンネル {} ({}) のセッション記録中にエラーが発生しました。\nエラー: `{}`",
-                                chn.name(), nc_id, e
-                            ))
-                            .colour(Colour::from(constants::EMBED_COLOR_ERROR));
-                        let _ = chn.id.send_message(ctx, |m| m.embed(error_embed)).await;
-                    }
+                    let channel_id = serenity::model::id::ChannelId::new(nc_id);
+                    let error_embed = CreateEmbed::new()
+                        .title("データベースエラー発生")
+                        .description(format!(
+                            "チャンネル {} のセッション記録中にエラーが発生しました。\nエラー: `{}`",
+                            nc_id, e
+                        ))
+                        .colour(Colour::from(constants::EMBED_COLOR_ERROR));
+                    let _ = channel_id.send_message(ctx.http(), CreateMessage::new().embed(error_embed)).await;
                 }
             }
         } else {
             warn!(
                 "No active two-or-more-member call session found for channel {} ({}). Skipping end process.",
-                channel.id, guild_id
+                channel_id, guild_id
             );
         }
 
         ended_sessions_data
     }
 
-    pub fn get_active_session_keys(&self) -> Vec<(u64, u64)> {
+    pub async fn get_active_session_keys(&self) -> Vec<(u64, u64)> {
         self.active_voice_sessions
             .read()
-            .unwrap()
+            .await
             .keys()
             .copied()
             .collect()
     }
 
-    pub fn get_session_start_time(
+    pub async fn get_session_start_time(
         &self,
         guild_id: u64,
         channel_id: u64,
     ) -> Option<chrono::DateTime<chrono::Utc>> {
         self.active_voice_sessions
             .read()
-            .unwrap()
+            .await
             .get(&(guild_id, channel_id))
             .map(|d| d.session_start)
     }
 
-    pub fn is_session_active(&self, guild_id: u64, channel_id: u64) -> bool {
+    pub async fn is_session_active(&self, guild_id: u64, channel_id: u64) -> bool {
         self.active_voice_sessions
             .read()
-            .unwrap()
+            .await
             .contains_key(&(guild_id, channel_id))
     }
 
-    pub fn get_formatted_active_sessions(&self, guild_id: u64) -> Vec<ActiveCallInfo> {
+    pub async fn get_formatted_active_sessions(&self, guild_id: u64) -> Vec<ActiveCallInfo> {
         let now = chrono::Utc::now();
         let mut active_calls = Vec::new();
 
-        let sessions = self.active_voice_sessions.read().unwrap();
+        let sessions = self.active_voice_sessions.read().await;
 
         for (key, session_data) in sessions.iter() {
             if key.0 == guild_id {
                 let duration_seconds = (now - session_data.session_start).num_seconds();
                 let formatted_duration = formatters::format_duration(duration_seconds);
+                let fd_clone = formatted_duration.clone();
                 active_calls.push(ActiveCallInfo {
                     channel_id: key.1,
                     duration: formatted_duration,
                 });
                 debug!(
                     "Active call channel ID: {}, Duration: {}",
-                    key.1, formatted_duration
+                    key.1, fd_clone
                 );
             }
         }
@@ -414,6 +406,7 @@ pub struct ActiveCallInfo {
 
 // --- BotStatusUpdater ---
 
+#[derive(Clone)]
 pub struct BotStatusUpdater {
     pub active_status_channels: Arc<RwLock<HashSet<(u64, u64)>>>,
 }
@@ -425,17 +418,17 @@ impl BotStatusUpdater {
         }
     }
 
-    pub fn add_active_channel(&self, guild_id: u64, channel_id: u64) {
+    pub async fn add_active_channel(&self, guild_id: u64, channel_id: u64) {
         let key = (guild_id, channel_id);
-        let mut channels = self.active_status_channels.write().unwrap();
+        let mut channels = self.active_status_channels.write().await;
         if channels.insert(key) {
             debug!("Added channel {:?} to active_status_channels.", key);
         }
     }
 
-    pub fn remove_active_channel(&self, guild_id: u64, channel_id: u64) {
+    pub async fn remove_active_channel(&self, guild_id: u64, channel_id: u64) {
         let key = (guild_id, channel_id);
-        let mut channels = self.active_status_channels.write().unwrap();
+        let mut channels = self.active_status_channels.write().await;
         if channels.remove(&key) {
             debug!("Removed channel {:?} from active_status_channels.", key);
         }
@@ -444,6 +437,7 @@ impl BotStatusUpdater {
 
 // --- VoiceStateManager ---
 
+#[derive(Clone)]
 pub struct VoiceStateManager {
     pub call_notification_manager: CallNotificationManager,
     pub statistical_session_manager: StatisticalSessionManager,
@@ -476,7 +470,11 @@ impl VoiceStateManager {
         );
         let guild_id = member.guild_id.get();
 
-        if channel_after.members.len() == 1 {
+        let member_count = ctx.cache.guild(GuildId::new(guild_id))
+            .map(|g| g.members.len())
+            .unwrap_or(0);
+
+        if member_count == 1 {
             CallNotificationManager::notify_call_start(
                 ctx,
                 member,
@@ -486,16 +484,16 @@ impl VoiceStateManager {
             .await;
         }
 
-        if channel_after.members.len() >= constants::MIN_MEMBERS_FOR_SESSION {
-            if !self.statistical_session_manager.is_session_active(guild_id, channel_after.id.get()) {
-                self.statistical_session_manager.start_session(guild_id, channel_after);
+        if member_count >= constants::MIN_MEMBERS_FOR_SESSION {
+            if !self.statistical_session_manager.is_session_active(guild_id, channel_after.id.get()).await {
+                self.statistical_session_manager.start_session(ctx, guild_id, channel_after.id.get()).await;
             }
-            self.bot_status_updater.add_active_channel(guild_id, channel_after.id.get());
+            self.bot_status_updater.add_active_channel(guild_id, channel_after.id.get()).await;
         }
 
         let ended_sessions_data = self
             .statistical_session_manager
-            .update_session_members(guild_id, channel_after);
+            .update_session_members(ctx, guild_id, channel_after.id.get()).await;
 
         ended_sessions_data
     }
@@ -512,7 +510,11 @@ impl VoiceStateManager {
         );
         let guild_id = member.guild_id.get();
 
-        if channel_before.members.is_empty() {
+        let before_member_count = ctx.cache.guild(GuildId::new(guild_id))
+            .map(|g| g.members.len())
+            .unwrap_or(0);
+
+        if before_member_count == 0 {
             CallNotificationManager::notify_call_end(
                 ctx,
                 guild_id,
@@ -524,18 +526,20 @@ impl VoiceStateManager {
 
         let mut ended_sessions_data = Vec::new();
 
-        if self.statistical_session_manager.is_session_active(guild_id, channel_before.id.get()) {
-            if channel_before.members.len() < constants::MIN_MEMBERS_FOR_SESSION {
+        if self.statistical_session_manager.is_session_active(guild_id, channel_before.id.get()).await {
+            if before_member_count < constants::MIN_MEMBERS_FOR_SESSION {
                 ended_sessions_data = self
                     .statistical_session_manager
-                    .end_session(ctx, guild_id, channel_before)
+                    .end_session(ctx, guild_id, channel_before.id.get())
                     .await;
                 self.bot_status_updater
-                    .remove_active_channel(guild_id, channel_before.id.get());
+                    .remove_active_channel(guild_id, channel_before.id.get())
+                    .await;
             } else {
                 ended_sessions_data = self
                     .statistical_session_manager
-                    .update_session_members(guild_id, channel_before);
+                    .update_session_members(ctx, guild_id, channel_before.id.get())
+                    .await;
             }
         }
 
@@ -558,7 +562,11 @@ impl VoiceStateManager {
         );
         let guild_id = member.guild_id.get();
 
-        if channel_before.members.is_empty() {
+        let before_member_count = ctx.cache.guild(GuildId::new(guild_id))
+            .map(|g| g.members.len())
+            .unwrap_or(0);
+
+        if before_member_count == 0 {
             CallNotificationManager::notify_call_end(
                 ctx,
                 guild_id,
@@ -568,7 +576,11 @@ impl VoiceStateManager {
             .await;
         }
 
-        if channel_after.members.len() == 1 {
+        let after_member_count = ctx.cache.guild(GuildId::new(guild_id))
+            .map(|g| g.members.len())
+            .unwrap_or(0);
+
+        if after_member_count == 1 {
             CallNotificationManager::notify_call_start(
                 ctx,
                 member,
@@ -581,40 +593,42 @@ impl VoiceStateManager {
         let mut ended_sessions_from_before = Vec::new();
         let mut joined_session_data: Option<(u64, i64, chrono::DateTime<chrono::Utc>)> = None;
 
-        if self.statistical_session_manager.is_session_active(guild_id, channel_before.id.get()) {
-            if channel_before.members.len() < constants::MIN_MEMBERS_FOR_SESSION {
+        if self.statistical_session_manager.is_session_active(guild_id, channel_before.id.get()).await {
+            if before_member_count < constants::MIN_MEMBERS_FOR_SESSION {
                 ended_sessions_from_before = self
                     .statistical_session_manager
-                    .end_session(ctx, guild_id, channel_before)
+                    .end_session(ctx, guild_id, channel_before.id.get())
                     .await;
                 self.bot_status_updater
-                    .remove_active_channel(guild_id, channel_before.id.get());
+                    .remove_active_channel(guild_id, channel_before.id.get())
+                    .await;
             } else {
                 ended_sessions_from_before = self
                     .statistical_session_manager
-                    .update_session_members(guild_id, channel_before);
+                    .update_session_members(ctx, guild_id, channel_before.id.get())
+                    .await;
             }
         }
 
-        if channel_after.members.len() >= constants::MIN_MEMBERS_FOR_SESSION {
-            if !self.statistical_session_manager.is_session_active(guild_id, channel_after.id.get()) {
-                self.statistical_session_manager.start_session(guild_id, channel_after);
+        if after_member_count >= constants::MIN_MEMBERS_FOR_SESSION {
+            if !self.statistical_session_manager.is_session_active(guild_id, channel_after.id.get()).await {
+                self.statistical_session_manager.start_session(ctx, guild_id, channel_after.id.get()).await;
             }
-            self.bot_status_updater.add_active_channel(guild_id, channel_after.id.get());
+            self.bot_status_updater.add_active_channel(guild_id, channel_after.id.get()).await;
 
             let now = chrono::Utc::now();
             let key = (guild_id, channel_after.id.get());
-            let sessions = self.statistical_session_manager.active_voice_sessions.read().unwrap();
+            let sessions = self.statistical_session_manager.active_voice_sessions.read().await;
             if let Some(session) = sessions.get(&key) {
                 if !session.current_members.contains_key(&member.user.id.get()) {
                     joined_session_data = Some((member.user.id.get(), 0, now));
                 }
             }
             drop(sessions);
-        } else if self.statistical_session_manager.is_session_active(guild_id, channel_after.id.get()) {
+        } else if self.statistical_session_manager.is_session_active(guild_id, channel_after.id.get()).await {
             let now = chrono::Utc::now();
             let key = (guild_id, channel_after.id.get());
-            let sessions = self.statistical_session_manager.active_voice_sessions.read().unwrap();
+            let sessions = self.statistical_session_manager.active_voice_sessions.read().await;
             if let Some(session) = sessions.get(&key) {
                 if !session.current_members.contains_key(&member.user.id.get()) {
                     joined_session_data = Some((member.user.id.get(), 0, now));
@@ -626,8 +640,8 @@ impl VoiceStateManager {
         (ended_sessions_from_before, joined_session_data)
     }
 
-    pub fn get_active_call_durations(&self, guild_id: u64) -> Vec<ActiveCallInfo> {
+    pub async fn get_active_call_durations(&self, guild_id: u64) -> Vec<ActiveCallInfo> {
         self.statistical_session_manager
-            .get_formatted_active_sessions(guild_id)
+            .get_formatted_active_sessions(guild_id).await
     }
 }

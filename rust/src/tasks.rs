@@ -3,7 +3,8 @@ use crate::db;
 use crate::formatters;
 use chrono::Datelike;
 use serenity::all::{Colour, CreateEmbed};
-use serenity::model::id::GuildId;
+use serenity::model::id::{ChannelId, GuildId};
+use serenity::builder::CreateMessage;
 use serenity::prelude::*;
 use tracing::{debug, error, info};
 
@@ -34,11 +35,6 @@ impl BotTasks {
                 None => continue,
             };
 
-            let nc = match ctx.cache.guild_channel(nc_id) {
-                Some(c) => c,
-                None => continue,
-            };
-
             let sessions_data = match db::get_monthly_voice_sessions(&prev_month).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -48,11 +44,11 @@ impl BotTasks {
             };
 
             if sessions_data.is_empty() {
-                let mut embed = serenity::builder::CreateEmbed::new();
-                embed.title(constants::EMBED_TITLE_MONTHLY_STATS);
-                embed.description(format!("{}は通話記録がありませんでした", prev_month));
-                embed.colour(Colour::from(constants::EMBED_COLOR_WARNING));
-                let _ = nc.id.send_message(ctx, |m| m.embed(embed)).await;
+                let embed = CreateEmbed::new()
+                    .title(constants::EMBED_TITLE_MONTHLY_STATS)
+                    .description(format!("{}は通話記録がありませんでした", prev_month))
+                    .colour(Colour::from(constants::EMBED_COLOR_WARNING));
+                let _ = ChannelId::new(nc_id).send_message(ctx.http(), CreateMessage::new().embed(embed)).await;
                 continue;
             }
 
@@ -67,16 +63,16 @@ impl BotTasks {
             let participants_map = db::get_participants_by_session_ids_inner(&[longest.id]).await;
             let participants = participants_map.get(&longest.id).cloned().unwrap_or_default();
             let participant_names: Vec<String> = participants.iter().filter_map(|&pid| {
-                guild.members.iter().find(|m| m.user.id.0 == pid).map(|m| m.display_name().to_string())
+                guild.members.iter().find(|(uid, _)| uid.get() == pid as u64).map(|(_, m)| m.display_name().to_string())
             }).collect();
 
-            let mut embed = serenity::builder::CreateEmbed::new();
-            embed.title(format!("【{}】通話統計情報", prev_month));
-            embed.colour(Colour::from(constants::EMBED_COLOR_SUCCESS));
-            embed.field(constants::EMBED_FIELD_AVERAGE_CALL_TIME, formatters::format_duration(monthly_avg), false);
-            embed.field(constants::EMBED_FIELD_LONGEST_CALL, format!("{}（{})\n参加: {}", formatters::format_duration(longest_duration), longest_date, participant_names.join(", ")), false);
+            let embed = CreateEmbed::new()
+                .title(format!("【{}】通話統計情報", prev_month))
+                .colour(Colour::from(constants::EMBED_COLOR_SUCCESS))
+                .field(constants::EMBED_FIELD_AVERAGE_CALL_TIME, formatters::format_duration(monthly_avg), false)
+                .field(constants::EMBED_FIELD_LONGEST_CALL, format!("{}（{})\n参加: {}", formatters::format_duration(longest_duration), longest_date, participant_names.join(", ")), false);
 
-            let _ = nc.id.send_message(ctx, |m| m.embed(embed)).await;
+            let _ = ChannelId::new(nc_id).send_message(ctx.http(), CreateMessage::new().embed(embed)).await;
             info!("Monthly stats sent for guild {}.", guild_id.get());
         }
     }
@@ -101,11 +97,6 @@ impl BotTasks {
                 None => continue,
             };
 
-            let nc = match ctx.cache.guild_channel(nc_id) {
-                Some(c) => c,
-                None => continue,
-            };
-
             let sessions_data = match db::get_annual_voice_sessions(&year).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -115,11 +106,11 @@ impl BotTasks {
             };
 
             if sessions_data.is_empty() {
-                let mut embed = serenity::builder::CreateEmbed::new();
-                embed.title(constants::EMBED_TITLE_ANNUAL_STATS);
-                embed.description(format!("{}年は通話記録がありませんでした", year));
-                embed.colour(Colour::from(constants::EMBED_COLOR_WARNING));
-                let _ = nc.id.send_message(ctx, |m| m.embed(embed)).await;
+                let embed = CreateEmbed::new()
+                    .title(constants::EMBED_TITLE_ANNUAL_STATS)
+                    .description(format!("{}年は通話記録がありませんでした", year))
+                    .colour(Colour::from(constants::EMBED_COLOR_WARNING));
+                let _ = ChannelId::new(nc_id).send_message(ctx.http(), CreateMessage::new().embed(embed)).await;
                 continue;
             }
 
@@ -134,16 +125,16 @@ impl BotTasks {
             let participants_map = db::get_participants_by_session_ids_inner(&[longest.id]).await;
             let participants = participants_map.get(&longest.id).cloned().unwrap_or_default();
             let participant_names: Vec<String> = participants.iter().filter_map(|&pid| {
-                guild.members.iter().find(|m| m.user.id.0 == pid).map(|m| m.display_name().to_string())
+                guild.members.iter().find(|(uid, _)| uid.get() == pid as u64).map(|(_, m)| m.display_name().to_string())
             }).collect();
 
-            let mut embed = serenity::builder::CreateEmbed::new();
-            embed.title(format!("【{}年】年間通話統計情報", year));
-            embed.colour(Colour::from(constants::EMBED_COLOR_MILESTONE));
-            embed.field("年間: 平均通話時間", formatters::format_duration(avg_duration), false);
-            embed.field("年間: 最長通話", format!("{}（{}）\n参加: {}", formatters::format_duration(longest_duration), longest_date, participant_names.join(", ")), false);
+            let embed = CreateEmbed::new()
+                .title(format!("【{}年】年間通話統計情報", year))
+                .colour(Colour::from(constants::EMBED_COLOR_MILESTONE))
+                .field("年間: 平均通話時間", formatters::format_duration(avg_duration), false)
+                .field("年間: 最長通話", format!("{}（{}）\n参加: {}", formatters::format_duration(longest_duration), longest_date, participant_names.join(", ")), false);
 
-            let _ = nc.id.send_message(ctx, |m| m.embed(embed)).await;
+            let _ = ChannelId::new(nc_id).send_message(ctx.http(), CreateMessage::new().embed(embed)).await;
             info!("Annual stats sent for guild {}.", guild_id.get());
         }
     }
