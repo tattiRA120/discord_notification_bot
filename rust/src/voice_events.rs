@@ -14,6 +14,7 @@ use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use chrono::Datelike;
 use tracing::{debug, error, info, warn};
 
 // --- SleepCheckManager ---
@@ -648,6 +649,46 @@ impl VoiceEvents {
 
 #[serenity::async_trait]
 impl EventHandler for VoiceEvents {
+    async fn ready(&self, ctx: Context, ready: Ready) {
+        info!("Logged in as {}", ready.user.name);
+
+        // スラッシュコマンドをグローバル登録
+        let commands = vec![
+            serenity::all::CreateCommand::new("stats").description("通話統計に関するコマンド"),
+            serenity::all::CreateCommand::new("help").description("コマンド一覧を表示します"),
+            serenity::all::CreateCommand::new("changesendchannel")
+                .description("通知を送信するチャンネルを設定します（管理者用）"),
+            serenity::all::CreateCommand::new("debug_annual_stats")
+                .description("指定した年度の年間通話統計情報を表示します（管理者用）"),
+            serenity::all::CreateCommand::new("set_sleep_check")
+                .description("寝落ち確認の設定を変更します（管理者用）"),
+            serenity::all::CreateCommand::new("unmute")
+                .description("寝落ちミュートを強制的に解除します"),
+        ];
+        if let Err(e) = ctx.http.create_global_commands(&commands).await {
+            error!("Failed to register global commands: {}", e);
+        } else {
+            info!("Global commands registered.");
+        }
+
+        // 各ギルドにコマンドを同期（即座に反映させるため）
+        for guild in ready.guilds.iter() {
+            if let Err(e) = ctx.http.create_guild_commands(guild.id, &commands).await {
+                error!("Failed to register guild commands for {}: {}", guild.id, e);
+            }
+        }
+        info!("Command synchronization completed for {} guilds.", ready.guilds.len());
+
+        // ステータス更新ループを開始
+        let vsm_guard = self.voice_state_manager.read().await;
+        let vsm_clone = vsm_guard.clone();
+        drop(vsm_guard);
+        let ctx_clone = ctx.clone();
+        tokio::spawn(async move {
+            VoiceStateManager::run_status_update_loop(vsm_clone, ctx_clone).await;
+        });
+    }
+
     async fn voice_state_update(&self, ctx: Context, before: Option<VoiceState>, after: VoiceState) {
         let guild_id = after.guild_id.or_else(|| before.as_ref().and_then(|v| v.guild_id));
         let Some(guild_id) = guild_id else { return };
@@ -819,8 +860,17 @@ impl EventHandler for VoiceEvents {
                 }
                 "help" => {
                     let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                        CreateInteractionResponseMessage::new().content("利用可能なコマンド:\n/stats monthly /total /ranking /current\n/help\n/changesendchannel\n/set_sleep_check\n/unmute")
+                        CreateInteractionResponseMessage::new().content("利用可能なコマンド:\n/stats monthly /total /ranking /current\n/help\n/changesendchannel\n/debug_annual_stats\n/set_sleep_check\n/unmute")
                     )).await;
+                }
+                "changesendchannel" => {
+                    self.handle_change_send_channel(&ctx, &command).await;
+                }
+                "debug_annual_stats" => {
+                    self.handle_debug_annual_stats(&ctx, &command).await;
+                }
+                "set_sleep_check" => {
+                    self.handle_set_sleep_check(&ctx, &command).await;
                 }
                 "unmute" => {
                     self.handle_unmute(&ctx, &command).await;
@@ -830,6 +880,239 @@ impl EventHandler for VoiceEvents {
                         CreateInteractionResponseMessage::new().content("不明なコマンドです。")
                     )).await;
                 }
+            }
+        }
+    }
+
+}
+impl VoiceEvents {
+    async fn handle_change_send_channel(
+        &self,
+        ctx: &Context,
+        command: &serenity::all::CommandInteraction,
+    ) {
+        let guild_id = match command.guild_id {
+            Some(id) => id.get(),
+            None => return,
+        };
+
+        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new()
+        )).await;
+
+        let channel_id = command.data.options.iter()
+            .find(|o| o.name == "channel")
+            .and_then(|o| o.value.as_channel_id())
+            .map(|c| c.get());
+
+        let Some(channel_id) = channel_id else {
+            let _ = command.edit_response(
+                &ctx.http,
+                EditInteractionResponse::new().content("チャンネルが指定されていません。")
+            ).await;
+            return;
+        };
+
+        let _ = crate::db::update_guild_settings(guild_id, None, None).await;
+
+        let channel_mention = serenity::all::ChannelId::new(channel_id).mention();
+        let content = format!("通知チャンネルを {} に設定しました", channel_mention);
+        let _ = command.edit_response(
+            &ctx.http,
+            EditInteractionResponse::new().content(content)
+        ).await;
+    }
+
+    async fn handle_debug_annual_stats(
+        &self,
+        ctx: &Context,
+        command: &serenity::all::CommandInteraction,
+    ) {
+        let _guild_id = match command.guild_id {
+            Some(id) => id.get(),
+            None => return,
+        };
+
+        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new()
+        )).await;
+
+        let year = command.data.options.iter()
+            .find(|o| o.name == "year")
+            .and_then(|o| o.value.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let year_str = if year.is_empty() {
+            let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
+            now.year().to_string()
+        } else {
+            year
+        };
+
+        match db::get_annual_voice_sessions(&year_str).await {
+            Ok(sessions) => {
+                if sessions.is_empty() {
+                    let _ = command.edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new().content(format!("{}年には通話記録がありませんでした", year_str))
+                    ).await;
+                    return;
+                }
+
+                let avg_duration = sessions.iter().map(|s| s.duration).sum::<i64>() / sessions.len() as i64;
+                let longest = sessions.iter().max_by_key(|s| s.duration).unwrap();
+                let longest_duration = longest.duration;
+                let longest_date = formatters::convert_utc_to_jst(
+                    chrono::DateTime::parse_from_rfc3339(&longest.start_time)
+                        .unwrap_or_else(|_| chrono::Utc::now().into()).into()
+                ).format("%Y/%m/%d").to_string();
+
+                let participants_map = db::get_participants_by_session_ids(&[longest.id]).await;
+                let participants = participants_map.get(&longest.id).cloned().unwrap_or_default();
+                let participant_names: Vec<String> = {
+                    let mut names = Vec::new();
+                    for &pid in &participants {
+                        match ctx.http.get_user(serenity::all::UserId::new(pid as u64)).await {
+                            Ok(user) => names.push(user.name),
+                            Err(_) => names.push(pid.to_string()),
+                        }
+                    }
+                    names
+                };
+
+                let content = format!(
+                    "【{}年】年間通話統計情報
+年間: 平均通話時間: {}
+年間: 最長通話: {}（{}）
+参加: {}",
+                    year_str,
+                    formatters::format_duration(avg_duration),
+                    formatters::format_duration(longest_duration),
+                    longest_date,
+                    participant_names.join(", ")
+                );
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content(content)
+                ).await;
+            }
+            Err(e) => {
+                error!("Failed to get annual sessions: {}", e);
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content("統計の取得に失敗しました。")
+                ).await;
+            }
+        }
+    }
+
+    async fn handle_set_sleep_check(
+        &self,
+        ctx: &Context,
+        command: &serenity::all::CommandInteraction,
+    ) {
+        let guild_id = match command.guild_id {
+            Some(id) => id.get(),
+            None => return,
+        };
+
+        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new()
+        )).await;
+
+        let lonely_timeout_minutes = command.data.options.iter()
+            .find(|o| o.name == "lonely_timeout_minutes")
+            .and_then(|o| o.value.as_i64());
+
+        let reaction_wait_minutes = command.data.options.iter()
+            .find(|o| o.name == "reaction_wait_minutes")
+            .and_then(|o| o.value.as_i64());
+
+        if lonely_timeout_minutes.is_none() && reaction_wait_minutes.is_none() {
+            match db::get_guild_settings(guild_id).await {
+                Ok(settings) => {
+                    let lonely: i64 = settings
+                        .try_get::<i64, _>(crate::constants::COLUMN_LONELY_TIMEOUT_MINUTES)
+                        .unwrap_or(crate::constants::DEFAULT_LONELY_TIMEOUT_MINUTES);
+                    let reaction: i64 = settings
+                        .try_get::<i64, _>(crate::constants::COLUMN_REACTION_WAIT_MINUTES)
+                        .unwrap_or(crate::constants::DEFAULT_REACTION_WAIT_MINUTES);
+                    let content = format!(
+                        "現在の寝落ち確認設定:
+一人以下の状態が続く時間: {} 分
+反応を待つ時間: {} 分",
+                        lonely, reaction
+                    );
+                    let _ = command.edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new().content(content)
+                    ).await;
+                }
+                Err(e) => {
+                    error!("Failed to get guild settings: {}", e);
+                    let _ = command.edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new().content("設定の取得に失敗しました。")
+                    ).await;
+                }
+            }
+            return;
+        }
+
+        if let Some(lt) = lonely_timeout_minutes {
+            if lt <= 0 {
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content(crate::constants::MESSAGE_LONELY_TIMEOUT_MIN_ERROR)
+                ).await;
+                return;
+            }
+        }
+        if let Some(rw) = reaction_wait_minutes {
+            if rw <= 0 {
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content(crate::constants::MESSAGE_REACTION_WAIT_MIN_ERROR)
+                ).await;
+                return;
+            }
+        }
+
+        if let Err(e) = db::update_guild_settings(guild_id, lonely_timeout_minutes, reaction_wait_minutes).await {
+            error!("Failed to update guild settings: {}", e);
+            let _ = command.edit_response(
+                &ctx.http,
+                EditInteractionResponse::new().content("設定の更新に失敗しました。")
+            ).await;
+            return;
+        }
+
+        match db::get_guild_settings(guild_id).await {
+            Ok(settings) => {
+                let lonely: i64 = settings
+                    .try_get::<i64, _>(crate::constants::COLUMN_LONELY_TIMEOUT_MINUTES)
+                        .unwrap_or(crate::constants::DEFAULT_LONELY_TIMEOUT_MINUTES);
+                let reaction: i64 = settings
+                    .try_get::<i64, _>(crate::constants::COLUMN_REACTION_WAIT_MINUTES)
+                        .unwrap_or(crate::constants::DEFAULT_REACTION_WAIT_MINUTES);
+                let content = format!(
+                    "寝落ち確認設定を更新しました:
+一人以下の状態が続く時間: {} 分
+反応を待つ時間: {} 分",
+                    lonely, reaction
+                );
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content(content)
+                ).await;
+            }
+            Err(e) => {
+                error!("Failed to get guild settings after update: {}", e);
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content("設定は更新されましたが、取得に失敗しました。")
+                ).await;
             }
         }
     }

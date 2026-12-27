@@ -2,13 +2,16 @@ use crate::config;
 use crate::constants;
 use crate::db;
 use crate::formatters;
-use serenity::all::{Colour, CreateEmbed};
+use serenity::all::{ActivityType, Colour, CreateEmbed, OnlineStatus};
 use serenity::builder::CreateMessage;
+use serenity::client::Context;
+use serenity::gateway::ActivityData;
 use serenity::model::prelude::*;
 use serenity::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use tokio::time::{interval, Duration};
 use tracing::{debug, error, info, warn};
 
 // --- CallNotificationManager ---
@@ -659,5 +662,69 @@ impl VoiceStateManager {
     pub async fn get_active_call_durations(&self, guild_id: u64) -> Vec<ActiveCallInfo> {
         self.statistical_session_manager
             .get_formatted_active_sessions(guild_id).await
+    }
+
+    /// ボットステータス更新タスクロープ（15秒間隔）
+    pub async fn run_status_update_loop(vsm: VoiceStateManager, ctx: Context) {
+        let mut interval = interval(Duration::from_secs(constants::STATUS_UPDATE_INTERVAL_SECONDS as u64));
+        loop {
+            interval.tick().await;
+            Self::_update_call_status(&vsm, &ctx).await;
+        }
+    }
+
+    async fn _update_call_status(vsm: &VoiceStateManager, ctx: &Context) {
+        let active_channels = {
+            let channels = vsm.bot_status_updater.active_status_channels.read().await;
+            channels.clone()
+        };
+
+        if active_channels.is_empty() {
+            ctx.set_presence(None, OnlineStatus::Online);
+            return;
+        }
+
+        let channel_key_to_display = active_channels.into_iter().next();
+        let Some((guild_id, channel_id)) = channel_key_to_display else {
+            ctx.set_presence(None, OnlineStatus::Online);
+            return;
+        };
+
+        if !vsm.statistical_session_manager.is_session_active(guild_id, channel_id).await {
+            vsm.bot_status_updater.active_status_channels.write().await.remove(&(guild_id, channel_id));
+            if vsm.bot_status_updater.active_status_channels.read().await.is_empty() {
+                ctx.set_presence(None, OnlineStatus::Online);
+            }
+            return;
+        }
+
+        let session_start_time = vsm.statistical_session_manager.get_session_start_time(guild_id, channel_id).await;
+        let Some(session_start) = session_start_time else {
+            vsm.bot_status_updater.active_status_channels.write().await.remove(&(guild_id, channel_id));
+            if vsm.bot_status_updater.active_status_channels.read().await.is_empty() {
+                ctx.set_presence(None, OnlineStatus::Online);
+            }
+            return;
+        };
+
+        let duration_seconds = (chrono::Utc::now() - session_start).num_seconds();
+        let formatted_duration = formatters::format_duration(duration_seconds);
+
+        let channel_name = match ctx.http.get_channel(ChannelId::new(channel_id)).await {
+            Ok(channel) => match channel {
+                Channel::Guild(c) => c.name().to_string(),
+                _ => format!("チャンネル {}", channel_id),
+            },
+            Err(_) => format!("チャンネル {}", channel_id),
+        };
+
+        let activity_name = format!("{}: {}", channel_name, formatted_duration);
+        let activity = ActivityData {
+            name: activity_name,
+            kind: ActivityType::Custom,
+            state: None,
+            url: None,
+        };
+        ctx.set_presence(Some(activity), OnlineStatus::Online);
     }
 }

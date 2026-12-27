@@ -6,6 +6,8 @@ mod formatters;
 mod tasks;
 mod voice_events;
 mod voice_state_manager;
+mod backup_db;
+mod webhook_log;
 
 use commands::BotCommands;
 use tasks::BotTasks;
@@ -19,7 +21,7 @@ use tracing::{error, info};
 struct BotData;
 
 impl TypeMapKey for BotData {
-    type Value = AppState;
+    type Value = Arc<AppState>;
 }
 
 pub struct AppState {
@@ -27,6 +29,7 @@ pub struct AppState {
     pub voice_state_manager: VoiceStateManager,
     pub bot_commands: BotCommands,
     pub http: Arc<Http>,
+    pub webhook_logger: webhook_log::WebhookLogger,
 }
 
 #[tokio::main]
@@ -64,12 +67,16 @@ async fn main() {
         voice_state_mgr.clone(),
     );
 
-    let app_state = AppState {
+    let webhook_url = std::env::var("DISCORD_WEBHOOK_URL").ok();
+    let webhook_logger = webhook_log::WebhookLogger::new(webhook_url);
+
+    let app_state = Arc::new(AppState {
         sleep_check_manager: sleep_check_mgr,
         voice_state_manager: voice_state_mgr,
         bot_commands,
         http: http.clone(),
-    };
+        webhook_logger,
+    });
 
     // 定期タスクロープをバックグラウンドで開始（client.start()より前にスポーン）
     let tasks_http = app_state.http.clone();
@@ -91,10 +98,12 @@ async fn main() {
 
     {
         let mut data = client.data.write().await;
-        data.insert::<BotData>(app_state);
+        data.insert::<BotData>(Arc::clone(&app_state));
     }
 
     if let Err(e) = client.start().await {
         error!("Bot error: {}", e);
     }
 }
+
+// コマンド同期は VoiceEvents::ready ハンドラ内で実行（serenity 0.12 の制約により）
