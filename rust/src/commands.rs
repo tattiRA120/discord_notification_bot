@@ -63,7 +63,7 @@ impl BotCommands {
                 .into()
         ).format("%Y/%m/%d").to_string();
 
-        let participants_map = db::get_participants_by_session_ids_inner(&[longest_session.id]).await;
+        let participants_map = db::get_participants_by_session_ids(&[longest_session.id]).await;
         let longest_participants = participants_map.get(&longest_session.id).cloned().unwrap_or_default();
         let longest_names = self._get_member_display_names(guild, &longest_participants.iter().map(|&x| x as u64).collect::<Vec<u64>>());
         let longest_info = format!("{}（{})

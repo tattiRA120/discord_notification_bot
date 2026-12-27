@@ -1,15 +1,16 @@
 use crate::config;
 use crate::constants;
 use crate::db;
+use crate::formatters;
 use crate::voice_state_manager::VoiceStateManager;
-use serenity::all::{Colour, CreateEmbed};
+use serenity::all::{Colour, CreateEmbed, CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse};
 use serenity::builder::{CreateMessage, EditMember};
 use serenity::http::Http;
 use serenity::model::id::{ChannelId, GuildId, UserId};
 use serenity::all::ReactionType;
 use serenity::model::prelude::*;
-use sqlx::Row;
 use serenity::prelude::*;
+use sqlx::Row;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -22,6 +23,7 @@ pub struct SleepCheckManager {
     pub lonely_voice_channels: Arc<RwLock<HashMap<(u64, u64), LonelyChannelInfo>>>,
     pub sleep_check_messages: Arc<RwLock<HashMap<u64, SleepCheckMessageInfo>>>,
     pub bot_muted_members: Arc<RwLock<Vec<u64>>>,
+    pub pending_reaction_waits: Arc<RwLock<HashMap<u64, ReactionWaitInfo>>>,
     pub http: Arc<Http>,
 }
 
@@ -38,14 +40,24 @@ pub struct SleepCheckMessageInfo {
     pub notification_channel_id: u64,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReactionWaitInfo {
+    pub member_id: u64,
+    pub channel_id: u64,
+    pub notification_channel_id: u64,
+    pub guild_id: u64,
+    pub message_id: u64,
+}
+
 impl SleepCheckManager {
-    pub fn new(http: Http) -> Self {
+    pub fn new(http: Arc<Http>) -> Self {
         info!("SleepCheckManager initialized.");
         Self {
             lonely_voice_channels: Arc::new(RwLock::new(HashMap::new())),
             sleep_check_messages: Arc::new(RwLock::new(HashMap::new())),
             bot_muted_members: Arc::new(RwLock::new(Vec::new())),
-            http: Arc::new(http),
+            pending_reaction_waits: Arc::new(RwLock::new(HashMap::new())),
+            http,
         }
     }
 
@@ -139,15 +151,7 @@ impl SleepCheckManager {
 
         tokio::time::sleep(tokio::time::Duration::from_secs(timeout_seconds as u64)).await;
 
-        match self.http.get_guild(GuildId::new(guild_id)).await {
-            Ok(_guild) => {},
-            Err(e) => {
-                warn!("Guild {} not found. Ending lonely state check. Error: {}", guild_id, e);
-                let key = (guild_id, channel_id);
-                self.lonely_voice_channels.write().await.remove(&key);
-                return;
-            }
-        }
+        let _ = self.http.get_guild(GuildId::new(guild_id)).await;
 
         let member = match self.http.get_member(GuildId::new(guild_id), UserId::new(member_id)).await {
             Ok(m) => m,
@@ -174,7 +178,7 @@ impl SleepCheckManager {
             let embed = CreateEmbed::new()
                 .title(constants::EMBED_TITLE_SLEEP_CHECK)
                 .description(format!(
-                    "{}さん、{} chで一人になってから時間が経ちました。\\n寝落ちしていませんか？反応がない場合、自動でサーバーミュートします。\\nミュートをキャンセルする場合は、 :white_check_mark: を押してください。",
+                    "{}さん、{} chで一人になってから時間が経ちました。\n寝落ちしていませんか？反応がない場合、自動でサーバーミュートします。\nミュートをキャンセルする場合は、 :white_check_mark: を押してください。",
                     member.user.id.mention(),
                     channel_id
                 ))
@@ -191,41 +195,38 @@ impl SleepCheckManager {
 
                     let message_id = message.id.get();
 
-                    tokio::time::sleep(tokio::time::Duration::from_secs(300)).await;
-
-                    let member = match self.http.get_member(GuildId::new(guild_id), UserId::new(member_id)).await {
-                        Ok(m) => m,
-                        Err(e) => {
-                            warn!("Member {} not found in channel {}. Error: {}", member_id, channel_id, e);
-                            let key = (guild_id, channel_id);
-                            self.lonely_voice_channels.write().await.remove(&key);
-                            return;
-                        }
+                    let reaction_wait = ReactionWaitInfo {
+                        member_id,
+                        channel_id,
+                        notification_channel_id: nc_id,
+                        guild_id,
+                        message_id,
                     };
+                    self.pending_reaction_waits.write().await.insert(message_id, reaction_wait);
+                    self.sleep_check_messages.write().await.insert(message_id, SleepCheckMessageInfo {
+                        member_id,
+                        channel_id,
+                        notification_channel_id: nc_id,
+                    });
 
-                    let edit_builder = EditMember::new().mute(true).deafen(true);
-                    if let Err(e) = self.http.edit_member(GuildId::new(guild_id), UserId::new(member_id), &edit_builder, None).await {
-                        error!("Failed to mute member {}: {}", member_id, e);
-                    } else {
-                        info!("Muted member {} ({}).", member.user.id, member_id);
-                    }
+                    let scm = self.clone();
+                    let nc = nc_id;
+                    let gid = guild_id;
+                    let cid = channel_id;
+                    let mid = member_id;
+                    let msg_id = message_id;
+                    tokio::spawn(async move {
+                        let wait_seconds = scm._get_reaction_wait_seconds(gid).await;
+                        tokio::time::sleep(tokio::time::Duration::from_secs(wait_seconds as u64)).await;
 
-                    if let Err(e) = db::increment_mute_count(member_id as i64).await {
-                        error!("Failed to increment mute count: {}", e);
-                    }
+                        let mut waits = scm.pending_reaction_waits.write().await;
+                        let still_waiting = waits.remove(&msg_id).is_some();
+                        drop(waits);
 
-                    let _ = self.lonely_voice_channels.write().await.remove(&(guild_id, channel_id));
-                    let _ = self.sleep_check_messages.write().await.remove(&message_id);
-
-                    let mute_channel_id = ChannelId::new(nc_id);
-                    let mute_embed = CreateEmbed::new()
-                        .title(constants::EMBED_TITLE_SLEEP_CHECK)
-                        .description(format!(
-                            "{}さんからの反応がなかったため、サーバーミュートしました。\\n再入室するとサーバーミュートが解除されます。",
-                            member.user.id.mention()
-                        ))
-                        .colour(Colour::from(constants::EMBED_COLOR_ERROR));
-                    let _ = mute_channel_id.send_message(&self.http, CreateMessage::new().embed(mute_embed)).await;
+                        if still_waiting {
+                            scm.handle_reaction_timeout(gid, cid, mid, nc, msg_id).await;
+                        }
+                    });
                 }
                 Err(e) => {
                     error!("Error sending sleep check message: {}", e);
@@ -243,6 +244,104 @@ impl SleepCheckManager {
         }
     }
 
+    async fn handle_reaction_timeout(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        member_id: u64,
+        notification_channel_id: u64,
+        message_id: u64,
+    ) {
+        let member = match self.http.get_member(GuildId::new(guild_id), UserId::new(member_id)).await {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("Member {} not found in channel {}. Error: {}", member_id, channel_id, e);
+                let key = (guild_id, channel_id);
+                self.lonely_voice_channels.write().await.remove(&key);
+                return;
+            }
+        };
+
+        let edit_builder = EditMember::new().mute(true).deafen(true);
+        if let Err(e) = self.http.edit_member(GuildId::new(guild_id), UserId::new(member_id), &edit_builder, None).await {
+            error!("Failed to mute member {}: {}", member_id, e);
+        } else {
+            info!("Muted member {} ({}).", member.user.id, member_id);
+        }
+
+        if let Err(e) = db::increment_mute_count(member_id as i64).await {
+            error!("Failed to increment mute count: {}", e);
+        }
+
+        let _ = self.lonely_voice_channels.write().await.remove(&(guild_id, channel_id));
+        let _ = self.sleep_check_messages.write().await.remove(&message_id);
+
+        let mute_channel_id = ChannelId::new(notification_channel_id);
+        let mute_embed = CreateEmbed::new()
+            .title(constants::EMBED_TITLE_SLEEP_CHECK)
+            .description(format!(
+                "{}さんからの反応がなかったため、サーバーミュートしました。\n再入室するとサーバーミュートが解除されます。",
+                member.user.id.mention()
+            ))
+            .colour(Colour::from(constants::EMBED_COLOR_ERROR));
+        let _ = mute_channel_id.send_message(&self.http, CreateMessage::new().embed(mute_embed)).await;
+    }
+
+    pub async fn handle_reaction_received(
+        &self,
+        guild_id: u64,
+        channel_id: u64,
+        member_id: u64,
+        notification_channel_id: u64,
+        message_id: u64,
+    ) {
+        let member = match self.http.get_member(GuildId::new(guild_id), UserId::new(member_id)).await {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("Member {} not found. Error: {}", member_id, e);
+                return;
+            }
+        };
+
+        let notification_channel = ChannelId::new(notification_channel_id);
+        let cancel_embed = CreateEmbed::new()
+            .title(constants::EMBED_TITLE_SLEEP_CHECK)
+            .description(format!(
+                "{}さんが反応しました。\nサーバーミュートをキャンセルしました。",
+                member.user.id.mention()
+            ))
+            .colour(Colour::from(constants::EMBED_COLOR_SUCCESS));
+        let _ = notification_channel.send_message(&self.http, CreateMessage::new().embed(cancel_embed)).await;
+
+        let channel_id_obj = ChannelId::new(notification_channel_id);
+        if let Ok(message) = channel_id_obj.message(&self.http, message_id).await {
+            let _ = message.delete(&self.http).await;
+        }
+
+        let _ = self.lonely_voice_channels.write().await.remove(&(guild_id, channel_id));
+        let _ = self.sleep_check_messages.write().await.remove(&message_id);
+        let _ = self.pending_reaction_waits.write().await.remove(&message_id);
+
+        let key = (guild_id, channel_id);
+        let scm_read = self.lonely_voice_channels.read().await;
+        let already_lonely = scm_read.contains_key(&key);
+        drop(scm_read);
+        let already_muted = self.bot_muted_members.read().await.contains(&member_id);
+        drop(self.bot_muted_members.read().await);
+        if !already_lonely && !already_muted {
+            let nc_id = crate::config::get_notification_channel_id(guild_id);
+            let scm = self.clone();
+            let mid = member_id;
+            let cid = channel_id;
+            let gid = guild_id;
+            tokio::spawn(async move {
+                let nc = nc_id;
+                scm.check_lonely_channel(gid, cid, mid, nc).await;
+                scm.add_lonely_channel(gid, cid, mid).await;
+            });
+        }
+    }
+
     async fn _get_lonely_timeout_seconds(&self, guild_id: u64) -> i64 {
         match db::get_guild_settings(guild_id).await {
             Ok(r) => {
@@ -255,7 +354,22 @@ impl SleepCheckManager {
                 error!("Failed to get lonely timeout: {}", e);
                 constants::DEFAULT_LONELY_TIMEOUT_MINUTES * constants::SECONDS_PER_MINUTE
             }
+        }
     }
+
+    async fn _get_reaction_wait_seconds(&self, guild_id: u64) -> i64 {
+        match db::get_guild_settings(guild_id).await {
+            Ok(r) => {
+                let minutes: i64 = r
+                    .try_get::<i64, _>(constants::COLUMN_REACTION_WAIT_MINUTES)
+                    .unwrap_or(constants::DEFAULT_REACTION_WAIT_MINUTES);
+                minutes * constants::SECONDS_PER_MINUTE
+            }
+            Err(e) => {
+                error!("Failed to get reaction wait: {}", e);
+                constants::DEFAULT_REACTION_WAIT_MINUTES * constants::SECONDS_PER_MINUTE
+            }
+        }
     }
 }
 
@@ -276,8 +390,261 @@ impl VoiceEvents {
             voice_state_manager: Arc::new(RwLock::new(voice_state_manager)),
         }
     }
-}
 
+    /// 退出したメンバーに関連付けられた寝落ち確認タスクをキャンセルし、メッセージを削除する
+    async fn handle_leave_cleanup(
+        scm: Arc<RwLock<SleepCheckManager>>,
+        member_id: u64,
+        _channel_id: u64,
+        _guild_id: u64,
+    ) {
+        let scm_guard = scm.read().await;
+        let messages_guard = scm_guard.sleep_check_messages.read().await;
+        let message_ids_to_remove: Vec<u64> = messages_guard
+            .iter()
+            .filter(|(_, v)| v.member_id == member_id)
+            .map(|(k, _)| *k)
+            .collect();
+        drop(messages_guard);
+        drop(scm_guard);
+
+        for message_id in message_ids_to_remove {
+            let scm_guard = scm.read().await;
+            let messages_guard = scm_guard.sleep_check_messages.read().await;
+            let notification_channel_id = messages_guard
+                .get(&message_id)
+                .map(|v| v.notification_channel_id);
+            let http = scm_guard.http.clone();
+            drop(messages_guard);
+            drop(scm_guard);
+
+            if let Some(nc_id) = notification_channel_id {
+                if let Err(e) = Self::delete_sleep_check_message(nc_id, message_id, &http).await {
+                    error!("Failed to delete sleep check message {}: {}", message_id, e);
+                }
+            }
+
+            let mut scm_write = scm.write().await;
+            let messages_write = &mut scm_write.sleep_check_messages;
+            let mut messages_guard = messages_write.write().await;
+            messages_guard.remove(&message_id);
+        }
+    }
+
+    async fn delete_sleep_check_message(
+        notification_channel_id: u64,
+        message_id: u64,
+        http: &Arc<Http>,
+    ) -> Result<(), serenity::Error> {
+        let channel_id = ChannelId::new(notification_channel_id);
+        let message = channel_id.message(http, message_id).await?;
+        message.delete(http).await?;
+        Ok(())
+    }
+
+    async fn handle_stats_monthly(
+        &self,
+        ctx: &Context,
+        command: &serenity::all::CommandInteraction,
+        month: &str,
+    ) {
+        let _guild_id = match command.guild_id {
+            Some(id) => id.get(),
+            None => return,
+        };
+
+        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new()
+        )).await;
+
+        let use_month = if month.is_empty() {
+            let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
+            now.format("%Y-%m").to_string()
+        } else {
+            month.to_string()
+        };
+
+        match db::get_monthly_voice_sessions(&use_month).await {
+            Ok(sessions) => {
+                if sessions.is_empty() {
+                    let _ = command.edit_response(
+                        &ctx.http,
+                        EditInteractionResponse::new().content(format!("{}は通話記録がありませんでした", use_month))
+                    ).await;
+                    return;
+                }
+                let monthly_avg = sessions.iter().map(|s| s.duration).sum::<i64>() / sessions.len() as i64;
+                let content = format!(
+                    "{}の月間統計:
+平均通話時間: {}
+セッション数: {}",
+                    use_month,
+                    formatters::format_duration(monthly_avg),
+                    sessions.len()
+                );
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content(content)
+                ).await;
+            }
+            Err(e) => {
+                error!("Failed to get monthly sessions: {}", e);
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content("統計の取得に失敗しました。")
+                ).await;
+            }
+        }
+    }
+
+    async fn handle_stats_total(
+        &self,
+        ctx: &Context,
+        command: &serenity::all::CommandInteraction,
+    ) {
+        let _guild_id = match command.guild_id {
+            Some(id) => id.get(),
+            None => return,
+        };
+
+        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new()
+        )).await;
+
+        let member_id = command.user.id.get() as i64;
+
+        match db::get_total_call_time(member_id).await {
+            Ok(total) => {
+                let content = format!("総通話時間: {}", formatters::format_duration(total));
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content(content)
+                ).await;
+            }
+            Err(e) => {
+                error!("Failed to get total call time: {}", e);
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content("統計の取得に失敗しました。")
+                ).await;
+            }
+        }
+    }
+
+    async fn handle_stats_ranking(
+        &self,
+        ctx: &Context,
+        command: &serenity::all::CommandInteraction,
+    ) {
+        let _guild_id = match command.guild_id {
+            Some(id) => id.get(),
+            None => return,
+        };
+
+        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new()
+        )).await;
+
+        match db::get_total_mute_counts().await {
+            Ok(mute_counts) => {
+                let content = if mute_counts.is_empty() {
+                    "まだ寝落ちミュートされたデータがありません。".to_string()
+                } else {
+                    let mut sorted: Vec<(i64, i64)> = mute_counts;
+                    sorted.sort_by(|a, b| b.1.cmp(&a.1));
+                    let lines: Vec<String> = sorted.iter().take(10).enumerate().map(|(i, (id, count))| {
+                        format!("{}. {} 回  <@{}>", i + 1, count, id)
+                    }).collect();
+                    format!("寝落ちミュートランキング:
+{}", lines.join("\n"))
+                };
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content(content)
+                ).await;
+            }
+            Err(e) => {
+                error!("Failed to get mute counts: {}", e);
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content("統計の取得に失敗しました。")
+                ).await;
+            }
+        }
+    }
+
+    async fn handle_stats_current(
+        &self,
+        ctx: &Context,
+        command: &serenity::all::CommandInteraction,
+    ) {
+        let guild_id = match command.guild_id {
+            Some(id) => id.get(),
+            None => return,
+        };
+
+        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new()
+        )).await;
+
+        let active_calls = {
+            let vsm = self.voice_state_manager.read().await;
+            vsm.get_active_call_durations(guild_id).await
+        };
+
+        if active_calls.is_empty() {
+            let _ = command.edit_response(
+                &ctx.http,
+                EditInteractionResponse::new().content("現在アクティブな通話はありません")
+            ).await;
+            return;
+        }
+
+        let content: String = active_calls.iter().map(|info| {
+            format!("チャンネル {}: {}", info.channel_id, info.duration)
+        }).collect::<Vec<_>>().join("\n");
+
+        let _ = command.edit_response(
+            &ctx.http,
+            EditInteractionResponse::new().content(format!("現在の通話状況:
+{}", content))
+        ).await;
+    }
+
+    async fn handle_unmute(
+        &self,
+        ctx: &Context,
+        command: &serenity::all::CommandInteraction,
+    ) {
+        let guild_id = match command.guild_id {
+            Some(id) => id.get(),
+            None => return,
+        };
+
+        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
+            CreateInteractionResponseMessage::new()
+        )).await;
+
+        let user_id = command.user.id.get();
+
+        match ctx.http.edit_member(GuildId::new(guild_id), UserId::new(user_id), &serenity::all::EditMember::new().mute(false).deafen(false), None).await {
+            Ok(_) => {
+                let _ = self.sleep_check_manager.write().await.remove_bot_muted_member(user_id).await;
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content("ミュートを強制解除しました。")
+                ).await;
+            }
+            Err(e) => {
+                error!("Failed to unmute: {}", e);
+                let _ = command.edit_response(
+                    &ctx.http,
+                    EditInteractionResponse::new().content("ミュート解除に失敗しました。ボットに権限があるか確認してください。")
+                ).await;
+            }
+        }
+    }
+}
 
 #[serenity::async_trait]
 impl EventHandler for VoiceEvents {
@@ -334,6 +701,75 @@ impl EventHandler for VoiceEvents {
                     }
                 }
             }
+            (Some(_before_channel_id), None) => {
+                if let Some(ch_before) = channel_before_obj {
+                    let channel_id_u64 = ch_before.id.get();
+                    let member_id_u64 = member.user.id.get();
+                    let guild_id_u64 = guild_id.get();
+
+                    let vsm = self.voice_state_manager.write().await;
+                    let _ended = vsm.notify_member_left(&ctx, &member, &ch_before).await;
+                    drop(vsm);
+
+                    // Remove sleep check messages for this member inline
+                    {
+                        let scm = self.sleep_check_manager.clone();
+                        let _http = scm.read().await.http.clone();
+                        let scm_read = scm.read().await;
+                        let messages_guard = scm_read.sleep_check_messages.read().await;
+                        let message_ids: Vec<u64> = messages_guard
+                            .iter()
+                            .filter(|(_, v)| v.member_id == member_id_u64)
+                            .map(|(k, _)| *k)
+                            .collect();
+                        drop(messages_guard);
+                        drop(scm_read);
+
+                        for message_id in message_ids {
+                            let scm_read = scm.read().await;
+                            let messages_guard = scm_read.sleep_check_messages.read().await;
+                            let nc_id = messages_guard.get(&message_id).map(|v| v.notification_channel_id);
+                            let http_clone = scm_read.http.clone();
+                            drop(messages_guard);
+                            drop(scm_read);
+
+                            if let Some(nc_id) = nc_id {
+                                if let Err(e) = Self::delete_sleep_check_message(nc_id, message_id, &http_clone).await {
+                                    error!("Failed to delete sleep check message {}: {}", message_id, e);
+                                }
+                            }
+
+                            let scm_write = self.sleep_check_manager.write().await;
+                            scm_write.sleep_check_messages.write().await.remove(&message_id);
+                        }
+                    }
+
+                    let key = (guild_id_u64, channel_id_u64);
+                    let already_lonely = {
+                        let scm_read = self.sleep_check_manager.read().await;
+                        scm_read.lonely_voice_channels.read().await.contains_key(&key)
+                    };
+                    let already_muted = {
+                        let scm_read = self.sleep_check_manager.read().await;
+                        scm_read.bot_muted_members.read().await.contains(&member_id_u64)
+                    };
+                    if !already_lonely && !already_muted {
+                        let nc_id = config::get_notification_channel_id(guild_id_u64);
+                        let scm = self.sleep_check_manager.clone();
+                        let mid = member_id_u64;
+                        let cid = channel_id_u64;
+                        let gid = guild_id_u64;
+                        let nc = nc_id;
+                        tokio::spawn(async move {
+                            {
+                                let scm_read = scm.read().await;
+                                scm_read.check_lonely_channel(gid, cid, mid, nc).await;
+                                scm_read.add_lonely_channel(gid, cid, mid).await;
+                            }
+                        });
+                    }
+                }
+            }
             (Some(before_channel_id), Some(channel_after)) => {
                 if channel_after != before_channel_id
                     && let Some(ch_before) = channel_before_obj
@@ -346,5 +782,55 @@ impl EventHandler for VoiceEvents {
             }
             _ => {}
         }
+    }
+
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        if let Interaction::Command(command) = interaction {
+            let command_name = command.data.name.as_str();
+
+            match command_name {
+                "stats" => {
+                    if let Some(subcommand) = command.data.options.first() {
+                        match subcommand.name.as_str() {
+                            "monthly" => {
+                                let month = "";
+                                self.handle_stats_monthly(&ctx, &command, month).await;
+                            }
+                            "total" => {
+                                self.handle_stats_total(&ctx, &command).await;
+                            }
+                            "ranking" => {
+                                self.handle_stats_ranking(&ctx, &command).await;
+                            }
+                            "current" => {
+                                self.handle_stats_current(&ctx, &command).await;
+                            }
+                            _ => {
+                                let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+                                    CreateInteractionResponseMessage::new().content("不明なサブコマンドです。")
+                                )).await;
+                            }
+                        }
+                    } else {
+                        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+                            CreateInteractionResponseMessage::new().content("サブコマンドを指定してください。")
+                        )).await;
+                    }
+                }
+                "help" => {
+                    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new().content("利用可能なコマンド:\n/stats monthly /total /ranking /current\n/help\n/changesendchannel\n/set_sleep_check\n/unmute")
+                    )).await;
+                }
+                "unmute" => {
+                    self.handle_unmute(&ctx, &command).await;
+                }
+                _ => {
+                    let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new().content("不明なコマンドです。")
+                    )).await;
+                }
+            }
         }
     }
+}

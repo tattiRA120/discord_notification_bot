@@ -462,6 +462,12 @@ pub async fn get_monthly_voice_sessions(
 }
 
 /// 指定されたセッションIDリストに含まれるセッションの参加者を取得し、セッションIDごとにグループ化して返します。
+pub async fn get_participants_by_session_ids(session_ids: &[i64]) -> HashMap<i64, Vec<i64>> {
+    get_participants_by_session_ids_inner(session_ids).await
+}
+
+/// 指定されたセッションIDリストに含まれるセッションの参加者を取得し、セッションIDごとにグループ化して返します。
+#[allow(dead_code)]
 pub(crate) async fn get_participants_by_session_ids_inner(session_ids: &[i64]) -> HashMap<i64, Vec<i64>> {
     if session_ids.is_empty() {
         return HashMap::new();

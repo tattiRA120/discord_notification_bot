@@ -6,13 +6,14 @@ mod formatters;
 mod tasks;
 mod voice_events;
 mod voice_state_manager;
-mod webhook_log;
 
 use commands::BotCommands;
+use tasks::BotTasks;
 use voice_events::{SleepCheckManager, VoiceEvents};
 use voice_state_manager::{BotStatusUpdater, CallNotificationManager, StatisticalSessionManager, VoiceStateManager};
 use serenity::http::Http;
 use serenity::prelude::*;
+use std::sync::Arc;
 use tracing::{error, info};
 
 struct BotData;
@@ -25,6 +26,7 @@ pub struct AppState {
     pub sleep_check_manager: SleepCheckManager,
     pub voice_state_manager: VoiceStateManager,
     pub bot_commands: BotCommands,
+    pub http: Arc<Http>,
 }
 
 #[tokio::main]
@@ -44,8 +46,8 @@ async fn main() {
 
     config::load_channels_from_file();
 
-    let http = Http::new(&token);
-    let sleep_check_mgr = SleepCheckManager::new(http);
+    let http = Arc::new(Http::new(&token));
+    let sleep_check_mgr = SleepCheckManager::new(http.clone());
     sleep_check_mgr.load_active_muted_members().await;
 
     let call_notification_mgr = CallNotificationManager::new();
@@ -66,7 +68,14 @@ async fn main() {
         sleep_check_manager: sleep_check_mgr,
         voice_state_manager: voice_state_mgr,
         bot_commands,
+        http: http.clone(),
     };
+
+    // 定期タスクロープをバックグラウンドで開始（client.start()より前にスポーン）
+    let tasks_http = app_state.http.clone();
+    tokio::spawn(async move {
+        BotTasks::run_task_loop(tasks_http).await;
+    });
 
     let intents = GatewayIntents::all();
     let mut builder = Client::builder(&token, intents);

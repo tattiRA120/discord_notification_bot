@@ -1,38 +1,67 @@
 use crate::constants;
 use crate::db;
 use crate::formatters;
-use chrono::Datelike;
+use chrono::{Datelike, Timelike};
 use serenity::all::{Colour, CreateEmbed};
-use serenity::model::id::ChannelId;
 use serenity::builder::CreateMessage;
-use serenity::prelude::*;
+use serenity::http::Http;
+use serenity::model::id::{ChannelId, UserId};
+use std::sync::Arc;
+use tokio::time::{interval, Duration};
 use tracing::{error, info};
 
-#[allow(dead_code)]
 pub struct BotTasks {}
 
-#[allow(dead_code)]
 impl BotTasks {
     pub fn new() -> Self {
         Self {}
     }
 
-    pub async fn send_monthly_stats_task(ctx: &Context) {
-        let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
-        if now.day() != 1 {
-            return;
-        }
+    /// 定期タスクロープ：毎分チェックして月次/年次統計を実行
+    pub async fn run_task_loop(http: Arc<Http>) {
+        let mut interval = interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
 
+            // 月次統計：毎月1日 18:00
+            if now.day() == 1 && now.hour() == 18 && now.minute() == 0 {
+                Self::send_monthly_stats_task(&http).await;
+            }
+
+            // 年次統計：12月31日 18:00
+            if now.month() == 12 && now.day() == 31 && now.hour() == 18 && now.minute() == 0 {
+                Self::send_annual_stats_task(&http).await;
+            }
+        }
+    }
+
+    pub async fn send_monthly_stats_task(http: &Arc<Http>) {
+        let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
         let prev_month = (now - chrono::Duration::days(1)).format("%Y-%m").to_string();
         info!("Starting monthly stats task for {}.", prev_month);
 
-        for guild_id in ctx.cache.guilds().iter() {
-            let guild = match ctx.cache.guild(*guild_id) {
-                Some(g) => g,
-                None => continue,
+        use crate::db::get_pool;
+
+        let pool = get_pool();
+        let rows: Vec<(String,)> = match sqlx::query_as("SELECT guild_id FROM settings")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                error!("Failed to get guilds from settings: {}", e);
+                return;
+            }
+        };
+
+        for (guild_id_str,) in rows {
+            let guild_id: u64 = match guild_id_str.parse() {
+                Ok(id) => id,
+                Err(_) => continue,
             };
 
-            let nc_id = match crate::config::get_notification_channel_id(guild_id.get()) {
+            let nc_id = match crate::config::get_notification_channel_id(guild_id) {
                 Some(id) => id,
                 None => continue,
             };
@@ -50,7 +79,7 @@ impl BotTasks {
                     .title(constants::EMBED_TITLE_MONTHLY_STATS)
                     .description(format!("{}は通話記録がありませんでした", prev_month))
                     .colour(Colour::from(constants::EMBED_COLOR_WARNING));
-                let _ = ChannelId::new(nc_id).send_message(ctx.http(), CreateMessage::new().embed(embed)).await;
+                let _ = ChannelId::new(nc_id).send_message(http, CreateMessage::new().embed(embed)).await;
                 continue;
             }
 
@@ -62,11 +91,18 @@ impl BotTasks {
                     .unwrap_or_else(|_| chrono::Utc::now().into()).into()
             ).format("%Y/%m/%d").to_string();
 
-            let participants_map = db::get_participants_by_session_ids_inner(&[longest.id]).await;
+            let participants_map = db::get_participants_by_session_ids(&[longest.id]).await;
             let participants = participants_map.get(&longest.id).cloned().unwrap_or_default();
-            let participant_names: Vec<String> = participants.iter().filter_map(|&pid| {
-                guild.members.iter().find(|(uid, _)| uid.get() == pid as u64).map(|(_, m)| m.display_name().to_string())
-            }).collect();
+            let participant_names: Vec<String> = {
+                let mut names = Vec::new();
+                for &pid in &participants {
+                    match http.get_user(UserId::new(pid as u64)).await {
+                        Ok(user) => names.push(user.name),
+                        Err(_) => names.push(pid.to_string()),
+                    }
+                }
+                names
+            };
 
             let embed = CreateEmbed::new()
                 .title(format!("【{}】通話統計情報", prev_month))
@@ -74,27 +110,37 @@ impl BotTasks {
                 .field(constants::EMBED_FIELD_AVERAGE_CALL_TIME, formatters::format_duration(monthly_avg), false)
                 .field(constants::EMBED_FIELD_LONGEST_CALL, format!("{}（{})\n参加: {}", formatters::format_duration(longest_duration), longest_date, participant_names.join(", ")), false);
 
-            let _ = ChannelId::new(nc_id).send_message(ctx.http(), CreateMessage::new().embed(embed)).await;
-            info!("Monthly stats sent for guild {}.", guild_id.get());
+            let _ = ChannelId::new(nc_id).send_message(http, CreateMessage::new().embed(embed)).await;
+            info!("Monthly stats sent for guild {}.", guild_id);
         }
     }
 
-    pub async fn send_annual_stats_task(ctx: &Context) {
+    pub async fn send_annual_stats_task(http: &Arc<Http>) {
         let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
-        if now.month() != 12 || now.day() != 31 {
-            return;
-        }
-
         let year = now.year().to_string();
         info!("Starting annual stats task for {}.", year);
 
-        for guild_id in ctx.cache.guilds().iter() {
-            let guild = match ctx.cache.guild(*guild_id) {
-                Some(g) => g,
-                None => continue,
+        use crate::db::get_pool;
+
+        let pool = get_pool();
+        let rows: Vec<(String,)> = match sqlx::query_as("SELECT guild_id FROM settings")
+            .fetch_all(pool)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                error!("Failed to get guilds from settings: {}", e);
+                return;
+            }
+        };
+
+        for (guild_id_str,) in rows {
+            let guild_id: u64 = match guild_id_str.parse() {
+                Ok(id) => id,
+                Err(_) => continue,
             };
 
-            let nc_id = match crate::config::get_notification_channel_id(guild_id.get()) {
+            let nc_id = match crate::config::get_notification_channel_id(guild_id) {
                 Some(id) => id,
                 None => continue,
             };
@@ -112,7 +158,7 @@ impl BotTasks {
                     .title(constants::EMBED_TITLE_ANNUAL_STATS)
                     .description(format!("{}年は通話記録がありませんでした", year))
                     .colour(Colour::from(constants::EMBED_COLOR_WARNING));
-                let _ = ChannelId::new(nc_id).send_message(ctx.http(), CreateMessage::new().embed(embed)).await;
+                let _ = ChannelId::new(nc_id).send_message(http, CreateMessage::new().embed(embed)).await;
                 continue;
             }
 
@@ -124,11 +170,18 @@ impl BotTasks {
                     .unwrap_or_else(|_| chrono::Utc::now().into()).into()
             ).format("%Y/%m/%d").to_string();
 
-            let participants_map = db::get_participants_by_session_ids_inner(&[longest.id]).await;
+            let participants_map = db::get_participants_by_session_ids(&[longest.id]).await;
             let participants = participants_map.get(&longest.id).cloned().unwrap_or_default();
-            let participant_names: Vec<String> = participants.iter().filter_map(|&pid| {
-                guild.members.iter().find(|(uid, _)| uid.get() == pid as u64).map(|(_, m)| m.display_name().to_string())
-            }).collect();
+            let participant_names: Vec<String> = {
+                let mut names = Vec::new();
+                for &pid in &participants {
+                    match http.get_user(UserId::new(pid as u64)).await {
+                        Ok(user) => names.push(user.name),
+                        Err(_) => names.push(pid.to_string()),
+                    }
+                }
+                names
+            };
 
             let embed = CreateEmbed::new()
                 .title(format!("【{}年】年間通話統計情報", year))
@@ -136,8 +189,8 @@ impl BotTasks {
                 .field("年間: 平均通話時間", formatters::format_duration(avg_duration), false)
                 .field("年間: 最長通話", format!("{}（{}）\n参加: {}", formatters::format_duration(longest_duration), longest_date, participant_names.join(", ")), false);
 
-            let _ = ChannelId::new(nc_id).send_message(ctx.http(), CreateMessage::new().embed(embed)).await;
-            info!("Annual stats sent for guild {}.", guild_id.get());
+            let _ = ChannelId::new(nc_id).send_message(http, CreateMessage::new().embed(embed)).await;
+            info!("Annual stats sent for guild {}.", guild_id);
         }
     }
 }
