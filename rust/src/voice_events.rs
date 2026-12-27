@@ -393,6 +393,7 @@ impl VoiceEvents {
     }
 
     /// 退出したメンバーに関連付けられた寝落ち確認タスクをキャンセルし、メッセージを削除する
+    #[allow(dead_code)]
     async fn handle_leave_cleanup(
         scm: Arc<RwLock<SleepCheckManager>>,
         member_id: u64,

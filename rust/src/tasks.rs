@@ -13,6 +13,7 @@ use tracing::{error, info};
 pub struct BotTasks {}
 
 impl BotTasks {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self {}
     }

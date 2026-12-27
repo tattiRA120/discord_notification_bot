@@ -5,6 +5,7 @@ use tracing::{error, info};
 
 /// データベースのバックアップを作成し、古いバックアップファイルを削除します。
 /// Python版 backup_db.py に相当。
+#[allow(dead_code)]
 pub fn backup_database() {
     info!("Starting database backup.");
 

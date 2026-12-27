@@ -142,6 +142,7 @@ impl WebhookLogger {
 }
 
 /// tracing 用のログレベル取得ヘルパー
+#[allow(dead_code)]
 pub fn log_level_from_metadata(metadata: &tracing::Metadata<'_>) -> Level {
     *metadata.level()
 }
