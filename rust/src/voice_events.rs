@@ -456,7 +456,7 @@ impl VoiceEvents {
         };
 
         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new()
+            CreateInteractionResponseMessage::new().ephemeral(true)
         )).await;
 
         let use_month = if month.is_empty() {
@@ -510,7 +510,7 @@ impl VoiceEvents {
         };
 
         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new()
+            CreateInteractionResponseMessage::new().ephemeral(true)
         )).await;
 
         let member_id = command.user.id.get() as i64;
@@ -544,7 +544,7 @@ impl VoiceEvents {
         };
 
         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new()
+            CreateInteractionResponseMessage::new().ephemeral(true)
         )).await;
 
         match db::get_total_mute_counts().await {
@@ -586,7 +586,7 @@ impl VoiceEvents {
         };
 
         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new()
+            CreateInteractionResponseMessage::new().ephemeral(true)
         )).await;
 
         let active_calls = {
@@ -624,7 +624,7 @@ impl VoiceEvents {
         };
 
         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new()
+            CreateInteractionResponseMessage::new().ephemeral(true)
         )).await;
 
         let user_id = command.user.id.get();
@@ -849,21 +849,38 @@ impl EventHandler for VoiceEvents {
                             }
                             _ => {
                                 let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                    CreateInteractionResponseMessage::new().content("不明なサブコマンドです。")
+                                    CreateInteractionResponseMessage::new().ephemeral(true).content("不明なサブコマンドです。")
                                 )).await;
                             }
                         }
                     } else {
                         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                            CreateInteractionResponseMessage::new().content("サブコマンドを指定してください。")
+                            CreateInteractionResponseMessage::new().ephemeral(true).content("サブコマンドを指定してください。")
                         )).await;
                     }
                 }
                 "help" => {
+                    let help_commands = vec![
+                        ("stats monthly", "指定した月の通話統計と寝落ちミュート回数ランキングを表示します。"),
+                        ("stats total", "指定したメンバーの総通話時間と寝落ちミュート回数を表示します。"),
+                        ("stats ranking", "総通話時間と寝落ちミュート回数のランキングを表示します。"),
+                        ("stats current", "現在の通話状況を表示します。"),
+                        ("help", "コマンド一覧を表示します"),
+                        ("changesendchannel", "通知を送信するチャンネルを設定します（管理者用）"),
+                        ("debug_annual_stats", "指定した年度の年間通話統計情報を表示します（管理者用）"),
+                        ("set_sleep_check", "寝落ち確認の設定を変更します（管理者用）"),
+                        ("unmute", "寝落ちミュートを強制的に解除します"),
+                    ];
+                    let mut embed = CreateEmbed::new()
+                        .title(constants::EMBED_TITLE_COMMAND_LIST)
+                        .colour(Colour::from(constants::EMBED_COLOR_SUCCESS));
+                    for (name, desc) in help_commands {
+                        embed = embed.field(name, desc, false);
+                    }
                     let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                        CreateInteractionResponseMessage::new().content("利用可能なコマンド:\n/stats monthly /total /ranking /current\n/help\n/changesendchannel\n/debug_annual_stats\n/set_sleep_check\n/unmute")
+                        CreateInteractionResponseMessage::new().ephemeral(true).embed(embed)
                     )).await;
-                }
+                },
                 "changesendchannel" => {
                     self.handle_change_send_channel(&ctx, &command).await;
                 }
@@ -878,7 +895,7 @@ impl EventHandler for VoiceEvents {
                 }
                 _ => {
                     let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                        CreateInteractionResponseMessage::new().content("不明なコマンドです。")
+                        CreateInteractionResponseMessage::new().ephemeral(true).content("不明なコマンドです。")
                     )).await;
                 }
             }
@@ -898,7 +915,7 @@ impl VoiceEvents {
         };
 
         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new()
+            CreateInteractionResponseMessage::new().ephemeral(true)
         )).await;
 
         let channel_id = command.data.options.iter()
@@ -935,7 +952,7 @@ impl VoiceEvents {
         };
 
         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new()
+            CreateInteractionResponseMessage::new().ephemeral(true)
         )).await;
 
         let year = command.data.options.iter()
@@ -1019,7 +1036,7 @@ impl VoiceEvents {
         };
 
         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Defer(
-            CreateInteractionResponseMessage::new()
+            CreateInteractionResponseMessage::new().ephemeral(true)
         )).await;
 
         let lonely_timeout_minutes = command.data.options.iter()
