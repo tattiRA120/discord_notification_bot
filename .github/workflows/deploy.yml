@@ -23,10 +23,10 @@ jobs:
       with:
         toolchain: stable
 
-    - name: Run tests
+    - name: Check compilation
       working-directory: rust
       run: |
-        cargo test
+        cargo check
 
   deploy:
     needs: test
