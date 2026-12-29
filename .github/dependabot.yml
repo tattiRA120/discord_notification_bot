@@ -26,3 +26,13 @@ updates:
       pre-commit-updates:
         patterns:
           - "*"
+
+  - package-ecosystem: "cargo"
+    directory: "/rust"
+    schedule:
+      interval: "weekly"
+    ignore:
+      - dependency-name: "rsa"
+        versions: [">= 0.10.0"]
+      - dependency-name: "rustls"
+      - dependency-name: "rustls-webpki"
