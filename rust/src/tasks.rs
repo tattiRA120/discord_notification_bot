@@ -24,6 +24,7 @@ impl BotTasks {
     pub async fn run_task_loop(http: Arc<Http>, voice_state_mgr: VoiceStateManager) {
         let mut interval = interval(Duration::from_secs(60));
         let mut last_backup_time: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut backup_skipped: bool = false;
         loop {
             interval.tick().await;
             let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
@@ -38,15 +39,18 @@ impl BotTasks {
                 Self::send_annual_stats_task(&http).await;
             }
 
-            // DBバックアップ：1日1回、ボイスチャンネルに誰もいなくなってから30分経過後
+            // DBバックアップ：1日1回周期、ボイスチャンネルに誰もいなくなってから30分経過後
+            // スキップ済みフラグが立っている場合は24時間周期を無視して即実行対象とする
             let now_utc = chrono::Utc::now();
-            let should_backup = last_backup_time.map_or(true, |last| {
+            let interval_elapsed = last_backup_time.map_or(true, |last| {
                 (now_utc - last).num_seconds() >= constants::BACKUP_INTERVAL_SECS
             });
+            let should_check_backup = interval_elapsed || backup_skipped;
 
-            if should_backup {
+            if should_check_backup {
                 // ボイスチャンネルに1人でもいればスキップ
                 if voice_state_mgr.is_anyone_in_voice_channel().await {
+                    backup_skipped = true;
                     debug!("Skipping backup: voice channel is not empty");
                 } else {
                     // 通話終了から30分経過しているか確認
@@ -61,6 +65,7 @@ impl BotTasks {
                         match backup_db::backup_database().await {
                             Ok(()) => {
                                 last_backup_time = Some(now_utc);
+                                backup_skipped = false;
                                 info!("Scheduled database backup completed.");
                             }
                             Err(e) => {
