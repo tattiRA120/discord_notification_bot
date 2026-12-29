@@ -152,8 +152,6 @@ impl SleepCheckManager {
 
         tokio::time::sleep(tokio::time::Duration::from_secs(timeout_seconds as u64)).await;
 
-        let _ = self.http.get_guild(GuildId::new(guild_id)).await;
-
         let member = match self.http.get_member(GuildId::new(guild_id), UserId::new(member_id)).await {
             Ok(m) => m,
             Err(e) => {
@@ -166,6 +164,9 @@ impl SleepCheckManager {
                 return;
             }
         };
+
+        // メンバーがギルドに存在することを確認（voice_state は Member にないため、
+        // チャンネル退出・移動ハンドラでの remove_lonely_channel 呼び出しで事前クリアを行う）
 
         info!(
             "Channel {} ({}) remains in a lonely state. Sending sleep check message.",
@@ -264,14 +265,27 @@ impl SleepCheckManager {
         };
 
         let edit_builder = EditMember::new().mute(true).deafen(true);
-        if let Err(e) = self.http.edit_member(GuildId::new(guild_id), UserId::new(member_id), &edit_builder, None).await {
-            error!("Failed to mute member {}: {}", member_id, e);
-        } else {
-            info!("Muted member {} ({}).", member.user.id, member_id);
-        }
-
-        if let Err(e) = db::increment_mute_count(member_id as i64).await {
-            error!("Failed to increment mute count: {}", e);
+        match self
+            .http
+            .edit_member(GuildId::new(guild_id), UserId::new(member_id), &edit_builder, None)
+            .await
+        {
+            Ok(_) => {
+                info!("Muted member {} ({}).", member.user.id, member_id);
+                // ミュート成功時のみカウントをインクリメント
+                if let Err(e) = db::increment_mute_count(member_id as i64).await {
+                    error!("Failed to increment mute count: {}", e);
+                }
+                let _ = self.lonely_voice_channels.write().await.remove(&(guild_id, channel_id));
+                let _ = self.sleep_check_messages.write().await.remove(&message_id);
+            }
+            Err(e) => {
+                error!("Failed to mute member {}: {}", member_id, e);
+                // ミュート失敗時は寝落ち状態をクリアしてリターン（ミュートカウントは増やさない）
+                let _ = self.lonely_voice_channels.write().await.remove(&(guild_id, channel_id));
+                let _ = self.sleep_check_messages.write().await.remove(&message_id);
+                return;
+            }
         }
 
         let _ = self.lonely_voice_channels.write().await.remove(&(guild_id, channel_id));
@@ -874,29 +888,73 @@ impl EventHandler for VoiceEvents {
                         }
                     }
 
+                    // チャンネル内の残りメンバーを収集（キャッシュガードを早期に解放するため）
+                    let remaining_member_ids: Vec<u64> = match ctx.cache.guild(guild_id) {
+                        Some(guild) => {
+                            let voice_states = &guild.voice_states;
+                            let members = &guild.members;
+                            voice_states
+                                .values()
+                                .filter(|vs| vs.channel_id == Some(ChannelId::new(channel_id_u64)))
+                                .filter_map(|vs| members.get(&vs.user_id).map(|m| m.user.id.get()))
+                                .collect()
+                        }
+                        None => {
+                            let scm = self.sleep_check_manager.clone();
+                            let gid = guild_id_u64;
+                            let cid = channel_id_u64;
+                            tokio::spawn(async move {
+                                scm.read().await.remove_lonely_channel(gid, cid).await;
+                            });
+                            Vec::new()
+                        }
+                    };
+
                     let key = (guild_id_u64, channel_id_u64);
-                    let already_lonely = {
-                        let scm_read = self.sleep_check_manager.read().await;
-                        scm_read.lonely_voice_channels.read().await.contains_key(&key)
-                    };
-                    let already_muted = {
-                        let scm_read = self.sleep_check_manager.read().await;
-                        scm_read.bot_muted_members.read().await.contains(&member_id_u64)
-                    };
-                    if !already_lonely && !already_muted {
-                        let nc_id = config::get_notification_channel_id(guild_id_u64);
-                        let scm = self.sleep_check_manager.clone();
-                        let mid = member_id_u64;
-                        let cid = channel_id_u64;
-                        let gid = guild_id_u64;
-                        let nc = nc_id;
-                        tokio::spawn(async move {
-                            {
-                                let scm_read = scm.read().await;
-                                scm_read.check_lonely_channel(gid, cid, mid, nc).await;
-                                scm_read.add_lonely_channel(gid, cid, mid).await;
+
+                    match remaining_member_ids.len() {
+                        0 => {
+                            // チャンネルが空になった → 寝落ち状態をクリア
+                            let scm = self.sleep_check_manager.clone();
+                            let gid = guild_id_u64;
+                            let cid = channel_id_u64;
+                            tokio::spawn(async move {
+                                scm.read().await.remove_lonely_channel(gid, cid).await;
+                            });
+                        }
+                        1 => {
+                            // 1人残った → そのメンバーに対して寝落ちチェックを開始
+                            let lonely_member_id = remaining_member_ids[0];
+                            let already_lonely = {
+                                let scm_read = self.sleep_check_manager.read().await;
+                                scm_read.lonely_voice_channels.read().await.contains_key(&key)
+                            };
+                            let already_muted = {
+                                let scm_read = self.sleep_check_manager.read().await;
+                                scm_read.bot_muted_members.read().await.contains(&lonely_member_id)
+                            };
+                            if !already_lonely && !already_muted {
+                                let nc_id = config::get_notification_channel_id(guild_id_u64);
+                                let scm = self.sleep_check_manager.clone();
+                                let mid = lonely_member_id;
+                                let cid = channel_id_u64;
+                                let gid = guild_id_u64;
+                                let nc = nc_id;
+                                tokio::spawn(async move {
+                                    scm.read().await.check_lonely_channel(gid, cid, mid, nc).await;
+                                    scm.write().await.add_lonely_channel(gid, cid, mid).await;
+                                });
                             }
-                        });
+                        }
+                        _ => {
+                            // 2人以上 → 寝落ち状態をクリア
+                            let scm = self.sleep_check_manager.clone();
+                            let gid = guild_id_u64;
+                            let cid = channel_id_u64;
+                            tokio::spawn(async move {
+                                scm.read().await.remove_lonely_channel(gid, cid).await;
+                            });
+                        }
                     }
                 }
             }
@@ -905,6 +963,72 @@ impl EventHandler for VoiceEvents {
                     && let Some(ch_before) = channel_before_obj
                     && let Some(ch_after) = channel_after_obj
                 {
+                    let guild_id_u64 = guild_id.get();
+                    let before_channel_id_u64 = before_channel_id.get();
+                    let after_channel_id_u64 = channel_after.get();
+
+                    // 移動元チャンネルの寝落ち状態を解除
+                    {
+                        let scm = self.sleep_check_manager.clone();
+                        let gid = guild_id_u64;
+                        let cid = before_channel_id_u64;
+                        tokio::spawn(async move {
+                            scm.read().await.remove_lonely_channel(gid, cid).await;
+                        });
+                    }
+
+                    // 移動先チャンネルの状態に応じた処理
+                    let remaining_members_after: Vec<u64> = match ctx.cache.guild(guild_id) {
+                        Some(guild) => {
+                            let voice_states = &guild.voice_states;
+                            let members = &guild.members;
+                            voice_states
+                                .values()
+                                .filter(|vs| vs.channel_id == Some(ChannelId::new(after_channel_id_u64)))
+                                .filter_map(|vs| members.get(&vs.user_id).map(|m| m.user.id.get()))
+                                .collect()
+                        }
+                        None => Vec::new(),
+                    };
+
+                    let key_after = (guild_id_u64, after_channel_id_u64);
+
+                    match remaining_members_after.len() {
+                        1 => {
+                            // 移動先に1人だけ → そのメンバーに寝落ちチェックを開始
+                            let lonely_member_id = remaining_members_after[0];
+                            let already_lonely = {
+                                let scm_read = self.sleep_check_manager.read().await;
+                                scm_read.lonely_voice_channels.read().await.contains_key(&key_after)
+                            };
+                            let already_muted = {
+                                let scm_read = self.sleep_check_manager.read().await;
+                                scm_read.bot_muted_members.read().await.contains(&lonely_member_id)
+                            };
+                            if !already_lonely && !already_muted {
+                                let nc_id = config::get_notification_channel_id(guild_id_u64);
+                                let scm = self.sleep_check_manager.clone();
+                                let mid = lonely_member_id;
+                                let cid = after_channel_id_u64;
+                                let gid = guild_id_u64;
+                                let nc = nc_id;
+                                tokio::spawn(async move {
+                                    scm.read().await.check_lonely_channel(gid, cid, mid, nc).await;
+                                    scm.write().await.add_lonely_channel(gid, cid, mid).await;
+                                });
+                            }
+                        }
+                        _ => {
+                            // 2人以上または0人 → 寝落ち状態をクリア
+                            let scm = self.sleep_check_manager.clone();
+                            let gid = guild_id_u64;
+                            let cid = after_channel_id_u64;
+                            tokio::spawn(async move {
+                                scm.read().await.remove_lonely_channel(gid, cid).await;
+                            });
+                        }
+                    }
+
                     let vsm = self.voice_state_manager.write().await;
                     let (_ended_before, _joined) = vsm.notify_member_moved(&ctx, &member, &ch_before, &ch_after).await;
                     drop(vsm);
