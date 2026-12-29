@@ -4,7 +4,7 @@ use crate::db;
 use crate::formatters;
 use crate::voice_state_manager::VoiceStateManager;
 use serenity::all::{Colour, CreateEmbed, CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse};
-use serenity::builder::{CreateMessage, EditMember};
+use serenity::builder::{CreateCommandOption, CreateMessage, EditMember};
 use serenity::http::Http;
 use serenity::model::id::{ChannelId, GuildId, UserId};
 use serenity::all::ReactionType;
@@ -655,14 +655,102 @@ impl EventHandler for VoiceEvents {
 
         // スラッシュコマンドをグローバル登録
         let commands = vec![
-            serenity::all::CreateCommand::new("stats").description("通話統計に関するコマンド"),
+            serenity::all::CreateCommand::new("stats")
+                .description("通話統計に関するコマンド")
+                .add_option(
+                    CreateCommandOption::new(
+                        CommandOptionType::SubCommandGroup,
+                        "stats",
+                        "通話統計に関するコマンド",
+                    )
+                    .add_sub_option(
+                        CreateCommandOption::new(
+                            CommandOptionType::SubCommand,
+                            "monthly",
+                            "指定した月の通話統計と寝落ちミュート回数ランキングを表示します。",
+                        )
+                        .add_sub_option(
+                            CreateCommandOption::new(
+                                CommandOptionType::String,
+                                "month",
+                                "表示したい月をYYYY-MM形式で入力してください (例: 2023-01)",
+                            )
+                        ),
+                    )
+                    .add_sub_option(
+                        CreateCommandOption::new(
+                            CommandOptionType::SubCommand,
+                            "total",
+                            "指定したメンバーの総通話時間と寝落ちミュート回数を表示します。",
+                        )
+                        .add_sub_option(
+                            CreateCommandOption::new(
+                                CommandOptionType::User,
+                                "member",
+                                "表示したいメンバーを選択してください",
+                            )
+                            .required(true),
+                        ),
+                    )
+                    .add_sub_option(
+                        CreateCommandOption::new(
+                            CommandOptionType::SubCommand,
+                            "ranking",
+                            "総通話時間と寝落ちミュート回数のランキングを表示します。",
+                        ),
+                    )
+                    .add_sub_option(
+                        CreateCommandOption::new(
+                            CommandOptionType::SubCommand,
+                            "current",
+                            "現在の通話状況を表示します。",
+                        ),
+                    ),
+                ),
             serenity::all::CreateCommand::new("help").description("コマンド一覧を表示します"),
             serenity::all::CreateCommand::new("changesendchannel")
-                .description("通知を送信するチャンネルを設定します（管理者用）"),
+                .description("通知を送信するチャンネルを設定します（管理者用）")
+                .add_option(
+                    CreateCommandOption::new(
+                        CommandOptionType::Channel,
+                        "channel",
+                        "通知を送信するチャンネル",
+                    )
+                    .channel_types(vec![ChannelType::Text])
+                    .required(true),
+                ),
             serenity::all::CreateCommand::new("debug_annual_stats")
-                .description("指定した年度の年間通話統計情報を表示します（管理者用）"),
+                .description("指定した年度の年間通話統計情報を表示します（管理者用）")
+                .add_option(
+                    CreateCommandOption::new(
+                        CommandOptionType::String,
+                        "year",
+                        "表示する年度（形式: YYYY）。省略時は今年",
+                    )
+                )
+                .add_option(
+                    CreateCommandOption::new(
+                        CommandOptionType::Boolean,
+                        "public",
+                        "結果をチャンネルに公開して送信するかどうか（Trueで公開）",
+                    )
+                ),
             serenity::all::CreateCommand::new("set_sleep_check")
-                .description("寝落ち確認の設定を変更します（管理者用）"),
+                .description("寝落ち確認の設定を変更します（管理者用）")
+                .add_option(
+                    CreateCommandOption::new(
+                        CommandOptionType::Integer,
+                        "lonely_timeout_minutes",
+                        "一人以下の状態が続く時間（分単位）",
+                    )
+                )
+                .add_option(
+                    CreateCommandOption::new(
+                        CommandOptionType::Integer,
+                        "reaction_wait_minutes",
+                        "反応を待つ時間（分単位）",
+                    )
+                ),
             serenity::all::CreateCommand::new("unmute")
                 .description("寝落ちミュートを強制的に解除します"),
         ];
@@ -832,26 +920,45 @@ impl EventHandler for VoiceEvents {
 
             match command_name {
                 "stats" => {
-                    if let Some(subcommand) = command.data.options.first() {
-                        match subcommand.name.as_str() {
-                            "monthly" => {
-                                let month = "";
-                                self.handle_stats_monthly(&ctx, &command, month).await;
-                            }
-                            "total" => {
-                                self.handle_stats_total(&ctx, &command).await;
-                            }
-                            "ranking" => {
-                                self.handle_stats_ranking(&ctx, &command).await;
-                            }
-                            "current" => {
-                                self.handle_stats_current(&ctx, &command).await;
-                            }
-                            _ => {
+                    // サブコマンドグループとして登録されているため、options[0] が stats グループ
+                    let stats_group = command.data.options.iter().find(|o| o.name == "stats");
+                    if let Some(group) = stats_group {
+                        if let serenity::model::application::CommandDataOptionValue::SubCommandGroup(sub_opts) = &group.value {
+                            if let Some(subcommand) = sub_opts.first() {
+                                match subcommand.name.as_str() {
+                                    "monthly" => {
+                                        if let serenity::model::application::CommandDataOptionValue::SubCommand(monthly_opts) = &subcommand.value {
+                                            let month = monthly_opts.iter()
+                                                .find(|o| o.name == "month")
+                                                .and_then(|o| o.value.as_str())
+                                                .unwrap_or("");
+                                            self.handle_stats_monthly(&ctx, &command, month).await;
+                                        }
+                                    }
+                                    "total" => {
+                                        self.handle_stats_total(&ctx, &command).await;
+                                    }
+                                    "ranking" => {
+                                        self.handle_stats_ranking(&ctx, &command).await;
+                                    }
+                                    "current" => {
+                                        self.handle_stats_current(&ctx, &command).await;
+                                    }
+                                    _ => {
+                                        let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+                                            CreateInteractionResponseMessage::new().ephemeral(true).content("不明なサブコマンドです。")
+                                        )).await;
+                                    }
+                                }
+                            } else {
                                 let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
-                                    CreateInteractionResponseMessage::new().ephemeral(true).content("不明なサブコマンドです。")
+                                    CreateInteractionResponseMessage::new().ephemeral(true).content("サブコマンドを指定してください。")
                                 )).await;
                             }
+                        } else {
+                            let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
+                                CreateInteractionResponseMessage::new().ephemeral(true).content("サブコマンドを指定してください。")
+                            )).await;
                         }
                     } else {
                         let _ = command.create_response(&ctx.http, CreateInteractionResponse::Message(
@@ -931,7 +1038,7 @@ impl VoiceEvents {
             return;
         };
 
-        let _ = crate::db::update_guild_settings(guild_id, None, None).await;
+        crate::config::set_notification_channel_id(guild_id, channel_id);
 
         let channel_mention = serenity::all::ChannelId::new(channel_id).mention();
         let content = format!("通知チャンネルを {} に設定しました", channel_mention);
