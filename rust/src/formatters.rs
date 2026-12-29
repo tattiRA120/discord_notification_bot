@@ -16,3 +16,18 @@ pub fn format_duration(duration_seconds: i64) -> String {
 pub fn convert_utc_to_jst(utc_time: DateTime<Utc>) -> DateTime<Tz> {
     utc_time.with_timezone(&chrono_tz::Asia::Tokyo)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(format_duration(0), "00:00:00");
+        assert_eq!(format_duration(60), "00:01:00");
+        assert_eq!(format_duration(3600), "01:00:00");
+        assert_eq!(format_duration(3661), "01:01:01");
+        assert_eq!(format_duration(7200), "02:00:00");
+        assert_eq!(format_duration(86399), "23:59:59");
+    }
+}

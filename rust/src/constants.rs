@@ -136,3 +136,43 @@ pub const CHANNELS_FILE_NAME: &str = "channels.json";
 pub fn allowed_mentions_everyone() -> CreateAllowedMentions {
     CreateAllowedMentions::new().everyone(true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_time_constants() {
+        assert_eq!(SECONDS_PER_MINUTE, 60);
+        assert_eq!(SECONDS_PER_HOUR, 3600);
+        assert_eq!(SECONDS_PER_HOUR, SECONDS_PER_MINUTE * 60);
+    }
+
+    #[test]
+    fn test_default_values() {
+        assert_eq!(DEFAULT_TOTAL_DURATION, 0);
+        assert_eq!(DEFAULT_LONELY_TIMEOUT_MINUTES, 180);
+        assert_eq!(DEFAULT_REACTION_WAIT_MINUTES, 5);
+    }
+
+    #[test]
+    fn test_milestone_threshold() {
+        assert_eq!(MILESTONE_THRESHOLD_SECONDS, 36000);
+        assert_eq!(MILESTONE_THRESHOLD_SECONDS, SECONDS_PER_HOUR * 10);
+    }
+
+    #[test]
+    fn test_embed_colors() {
+        assert_eq!(EMBED_COLOR_ERROR, 0xFF0000);
+        assert_eq!(EMBED_COLOR_SUCCESS, 0x2ECC71);
+        assert_eq!(EMBED_COLOR_WARNING, 0xE67E22);
+        assert_eq!(EMBED_COLOR_INFO, 0x3498DB);
+        assert_eq!(EMBED_COLOR_MILESTONE, 0xF1C40F);
+    }
+
+    #[test]
+    fn test_allowed_mentions_everyone() {
+        let mentions = allowed_mentions_everyone();
+        let _ = format!("{:?}", mentions);
+    }
+}
