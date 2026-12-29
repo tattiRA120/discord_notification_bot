@@ -14,3 +14,4 @@ task/
 archive/
 rust/target/
 rust/.env
+logs/

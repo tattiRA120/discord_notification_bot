@@ -100,13 +100,16 @@ impl CallNotificationManager {
             let embed = CreateEmbed::new()
                 .title(constants::EMBED_TITLE_CALL_START)
                 .colour(Colour::from(constants::EMBED_COLOR_CALL_START))
-                .thumbnail(member.user.avatar_url().unwrap_or_default())
-                .field(constants::EMBED_FIELD_CHANNEL, &channel.name, false)
-                .field(constants::EMBED_FIELD_STARTED_BY, member.display_name(), false)
+                .thumbnail(format!(
+                    "{}?size=128",
+                    member.user.avatar_url().unwrap_or_default()
+                ))
+                .field(constants::EMBED_FIELD_CHANNEL, &channel.name, true)
+                .field(constants::EMBED_FIELD_STARTED_BY, member.display_name(), true)
                 .field(
                     constants::EMBED_FIELD_START_TIME,
                     jst_time.format("%Y/%m/%d %H:%M:%S").to_string(),
-                    false,
+                    true,
                 );
 
             Self::send_notification_embed(
@@ -147,8 +150,8 @@ impl CallNotificationManager {
             let embed = CreateEmbed::new()
                 .title(constants::EMBED_TITLE_CALL_END)
                 .colour(Colour::from(constants::EMBED_COLOR_CALL_END))
-                .field("チャンネル", &channel.name, false)
-                .field("通話時間", &duration_str, false);
+                .field("チャンネル", &channel.name, true)
+                .field("通話時間", &duration_str, true);
 
             Self::send_notification_embed(ctx, guild_id, embed, None, None).await;
         } else {
@@ -504,8 +507,10 @@ impl VoiceStateManager {
             "notify_member_joined: Member {} joined channel {} ({}).",
             member_id, channel_id, channel_id
         );
-        let member_count = ctx.cache.guild(GuildId::new(guild_id))
-            .map(|g| g.members.len())
+        let member_count = ctx.cache.guild(guild_id)
+            .map(|g| g.voice_states.values()
+                .filter(|vs| vs.channel_id == Some(channel_id.into()))
+                .count())
             .unwrap_or(0);
 
         if member_count == 1 {
@@ -549,8 +554,10 @@ impl VoiceStateManager {
         );
         let guild_id = member.guild_id.get();
 
-        let before_member_count = ctx.cache.guild(GuildId::new(guild_id))
-            .map(|g| g.members.len())
+        let before_member_count = ctx.cache.guild(guild_id)
+            .map(|g| g.voice_states.values()
+                .filter(|vs| vs.channel_id == Some(channel_before.id.get().into()))
+                .count())
             .unwrap_or(0);
 
         if before_member_count == 0 {
@@ -602,8 +609,10 @@ impl VoiceStateManager {
         );
         let guild_id = member.guild_id.get();
 
-        let before_member_count = ctx.cache.guild(GuildId::new(guild_id))
-            .map(|g| g.members.len())
+        let before_member_count = ctx.cache.guild(guild_id)
+            .map(|g| g.voice_states.values()
+                .filter(|vs| vs.channel_id == Some(channel_before.id.get().into()))
+                .count())
             .unwrap_or(0);
 
         if before_member_count == 0 {
@@ -616,8 +625,10 @@ impl VoiceStateManager {
             .await;
         }
 
-        let after_member_count = ctx.cache.guild(GuildId::new(guild_id))
-            .map(|g| g.members.len())
+        let after_member_count = ctx.cache.guild(guild_id)
+            .map(|g| g.voice_states.values()
+                .filter(|vs| vs.channel_id == Some(channel_after.id.get().into()))
+                .count())
             .unwrap_or(0);
 
         if after_member_count == 1 {
