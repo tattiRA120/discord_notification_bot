@@ -26,7 +26,7 @@ jobs:
     - name: Run tests
       working-directory: rust
       run: |
-        cargo test || cargo build --release
+        cargo test
 
   deploy:
     needs: test
