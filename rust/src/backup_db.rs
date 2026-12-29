@@ -1,46 +1,69 @@
-use crate::constants::{BACKUP_DIR_NAME, BACKUP_FILE_PREFIX, DB_FILE_EXTENSION, DB_FILE_NAME, NUM_BACKUP_FILES_TO_KEEP};
+use crate::constants::{BACKUP_FILE_PREFIX, BACKUP_SUBPATH, DB_FILE_EXTENSION, DB_FILE_NAME, NUM_BACKUP_FILES_TO_KEEP};
+use crate::db::get_pool;
 use std::fs;
 use std::path::Path;
-use tracing::{error, info};
+use sqlx;
+use tracing::{error, info, warn};
 
 /// データベースのバックアップを作成し、古いバックアップファイルを削除します。
-/// Python版 backup_db.py に相当。
-#[allow(dead_code)]
-pub fn backup_database() {
+/// ホームディレクトリ以下の ~/backups/discord_bot_db/ に保存します。
+/// 通話アイドル時のみ呼び出すことを前提としています。
+pub async fn backup_database() -> Result<(), String> {
     info!("Starting database backup.");
 
+    // ホームディレクトリを取得
+    let home = std::env::var("HOME").map_err(|e| format!("Failed to get HOME env var: {}", e))?;
+    let backup_root = format!("{}/{}", home, BACKUP_SUBPATH);
+
     // バックアップディレクトリを作成
-    if !Path::new(BACKUP_DIR_NAME).exists() {
-        if let Err(e) = fs::create_dir_all(BACKUP_DIR_NAME) {
-            error!("Failed to create backup directory '{}': {}", BACKUP_DIR_NAME, e);
-            return;
+    if !Path::new(&backup_root).exists() {
+        if let Err(e) = fs::create_dir_all(&backup_root) {
+            error!("Failed to create backup directory '{}': {}", backup_root, e);
+            return Err(format!("Failed to create backup directory: {}", e));
         }
-        info!("Created backup directory '{}'.", BACKUP_DIR_NAME);
+        info!("Created backup directory '{}'.", backup_root);
+    }
+
+    // WALチェックポイントを実行して、WALファイルの変更をメインDBに反映
+    // これにより、ファイルコピー時の整合性を高める
+    match sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(get_pool()).await {
+        Ok(_) => info!("WAL checkpoint completed."),
+        Err(e) => warn!("WAL checkpoint failed (non-critical): {}", e),
     }
 
     // タイムスタンプ付きバックアップファイル名を生成
     let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
     let backup_file = format!(
         "{}/{}{}{}",
-        BACKUP_DIR_NAME, BACKUP_FILE_PREFIX, timestamp, DB_FILE_EXTENSION
+        backup_root, BACKUP_FILE_PREFIX, timestamp, DB_FILE_EXTENSION
     );
+    let temp_file = format!("{}.tmp", backup_file);
     info!("Backup file name: {}", backup_file);
 
-    // データベースファイルをコピー
-    match fs::copy(DB_FILE_NAME, &backup_file) {
+    // データベースファイルを一時ファイルにコピー
+    match fs::copy(DB_FILE_NAME, &temp_file) {
         Ok(_) => {
-            info!("Database backup completed: {}", backup_file);
+            info!("Database backup copied to temp file: {}", temp_file);
         }
         Err(e) => {
             error!("Failed to copy database file: {}", e);
-            return;
+            return Err(format!("Failed to copy database file: {}", e));
         }
     }
+
+    // アトミックに最終パスへリネーム（部分的なファイルが残らないように）
+    if let Err(e) = fs::rename(&temp_file, &backup_file) {
+        error!("Failed to rename temp backup file: {}", e);
+        // 一時ファイルを削除してクリーンアップ
+        let _ = fs::remove_file(&temp_file);
+        return Err(format!("Failed to rename temp backup file: {}", e));
+    }
+    info!("Database backup completed: {}", backup_file);
 
     // 古いバックアップファイルを削除
     info!("Starting deletion of old backup files.");
 
-    let mut backup_files: Vec<_> = match fs::read_dir(BACKUP_DIR_NAME) {
+    let mut backup_files: Vec<_> = match fs::read_dir(&backup_root) {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .filter(|e| {
@@ -51,7 +74,7 @@ pub fn backup_database() {
             .collect(),
         Err(e) => {
             error!("Failed to read backup directory: {}", e);
-            return;
+            return Err(format!("Failed to read backup directory: {}", e));
         }
     };
 
@@ -85,4 +108,5 @@ pub fn backup_database() {
     }
 
     info!("Database backup process finished.");
+    Ok(())
 }

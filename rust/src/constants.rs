@@ -34,6 +34,9 @@ pub const MILESTONE_THRESHOLD_SECONDS: i64 = 36000; // マイルストーン通�
 
 // Backup related constants
 pub const BACKUP_DIR_NAME: &str = "backups";
+pub const BACKUP_SUBPATH: &str = "backups/discord_bot_db"; // ホームディレクトリ以下の相対パス
+pub const BACKUP_INTERVAL_SECS: i64 = 24 * 60 * 60; // 1日1回
+pub const CALL_IDLE_WAIT_SECS: i64 = 30 * 60; // 通話終了後30分待機
 pub const NUM_BACKUP_FILES_TO_KEEP: usize = 7;
 pub const BACKUP_FILE_PREFIX: &str = "voice_stats_";
 pub const DB_FILE_EXTENSION: &str = ".db";

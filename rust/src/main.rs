@@ -47,6 +47,13 @@ async fn main() {
     }
     info!("Database initialized.");
 
+    // 起動時に1回バックアップを実行
+    if let Err(e) = backup_db::backup_database().await {
+        error!("Startup database backup failed: {}", e);
+    } else {
+        info!("Startup database backup completed.");
+    }
+
     config::load_channels_from_file();
 
     let http = Arc::new(Http::new(&token));
@@ -80,8 +87,9 @@ async fn main() {
 
     // 定期タスクロープをバックグラウンドで開始（client.start()より前にスポーン）
     let tasks_http = app_state.http.clone();
+    let tasks_vsm = app_state.voice_state_manager.clone();
     tokio::spawn(async move {
-        BotTasks::run_task_loop(tasks_http).await;
+        BotTasks::run_task_loop(tasks_http, tasks_vsm).await;
     });
 
     let intents = GatewayIntents::all();

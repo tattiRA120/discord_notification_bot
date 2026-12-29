@@ -457,6 +457,7 @@ pub struct VoiceStateManager {
     pub call_notification_manager: CallNotificationManager,
     pub statistical_session_manager: StatisticalSessionManager,
     pub bot_status_updater: BotStatusUpdater,
+    pub last_call_end_time: Arc<RwLock<Option<chrono::DateTime<chrono::Utc>>>>,
 }
 
 impl VoiceStateManager {
@@ -470,7 +471,26 @@ impl VoiceStateManager {
             call_notification_manager,
             statistical_session_manager,
             bot_status_updater,
+            last_call_end_time: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// ボイスチャンネルに1人でも接続中かどうかを判定する。
+    /// call_sessions にエントリがあれば、誰かがボイスチャンネルにいるとみなす。
+    pub async fn is_anyone_in_voice_channel(&self) -> bool {
+        let sessions = self.call_notification_manager.call_sessions.read().await;
+        !sessions.is_empty()
+    }
+
+    /// 最後に通話が終了した時刻を取得する。
+    pub async fn get_last_call_end_time(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        *self.last_call_end_time.read().await
+    }
+
+    /// 最後に通話が終了した時刻を記録する。
+    pub async fn record_call_end_time(&self, time: chrono::DateTime<chrono::Utc>) {
+        *self.last_call_end_time.write().await = Some(time);
+        info!("Recorded last call end time: {}", time);
     }
 
     pub async fn notify_member_joined(
@@ -541,6 +561,7 @@ impl VoiceStateManager {
                 &self.call_notification_manager.call_sessions,
             )
             .await;
+            self.record_call_end_time(chrono::Utc::now()).await;
         }
 
         let mut ended_sessions_data = Vec::new();

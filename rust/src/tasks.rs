@@ -1,6 +1,8 @@
+use crate::backup_db;
 use crate::constants;
 use crate::db;
 use crate::formatters;
+use crate::voice_state_manager::VoiceStateManager;
 use chrono::{Datelike, Timelike};
 use serenity::all::{Colour, CreateEmbed};
 use serenity::builder::CreateMessage;
@@ -8,7 +10,7 @@ use serenity::http::Http;
 use serenity::model::id::{ChannelId, UserId};
 use std::sync::Arc;
 use tokio::time::{interval, Duration};
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 pub struct BotTasks {}
 
@@ -18,9 +20,10 @@ impl BotTasks {
         Self {}
     }
 
-    /// 定期タスクロープ：毎分チェックして月次/年次統計を実行
-    pub async fn run_task_loop(http: Arc<Http>) {
+    /// 定期タスクロープ：毎分チェックして月次/年次統計とDBバックアップを実行
+    pub async fn run_task_loop(http: Arc<Http>, voice_state_mgr: VoiceStateManager) {
         let mut interval = interval(Duration::from_secs(60));
+        let mut last_backup_time: Option<chrono::DateTime<chrono::Utc>> = None;
         loop {
             interval.tick().await;
             let now = chrono::Utc::now().with_timezone(&chrono_tz::Asia::Tokyo);
@@ -33,6 +36,41 @@ impl BotTasks {
             // 年次統計：12月31日 18:00
             if now.month() == 12 && now.day() == 31 && now.hour() == 18 && now.minute() == 0 {
                 Self::send_annual_stats_task(&http).await;
+            }
+
+            // DBバックアップ：1日1回、ボイスチャンネルに誰もいなくなってから30分経過後
+            let now_utc = chrono::Utc::now();
+            let should_backup = last_backup_time.map_or(true, |last| {
+                (now_utc - last).num_seconds() >= constants::BACKUP_INTERVAL_SECS
+            });
+
+            if should_backup {
+                // ボイスチャンネルに1人でもいればスキップ
+                if voice_state_mgr.is_anyone_in_voice_channel().await {
+                    debug!("Skipping backup: voice channel is not empty");
+                } else {
+                    // 通話終了から30分経過しているか確認
+                    let last_call_end = voice_state_mgr.get_last_call_end_time().await;
+                    let idle_enough = match last_call_end {
+                        Some(t) => (now_utc - t).num_seconds() >= constants::CALL_IDLE_WAIT_SECS,
+                        None => true, // 通話履歴がない場合は即実行可能
+                    };
+
+                    if idle_enough {
+                        info!("Starting scheduled database backup.");
+                        match backup_db::backup_database().await {
+                            Ok(()) => {
+                                last_backup_time = Some(now_utc);
+                                info!("Scheduled database backup completed.");
+                            }
+                            Err(e) => {
+                                error!("Scheduled database backup failed: {}", e);
+                            }
+                        }
+                    } else {
+                        debug!("Skipping backup: call ended less than 30 minutes ago");
+                    }
+                }
             }
         }
     }
